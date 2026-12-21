@@ -121,7 +121,7 @@ func content(r obj) string { return r["content"].([]any)[0].(obj)["text"].(strin
 func TestMCP(t *testing.T) {
 	p := connect(t, &handler{})
 	init := p.request("initialize", obj{"protocolVersion": "2025-03-26"})
-	if init["protocolVersion"] != "2025-03-26" || init["capabilities"].(obj)["tools"] == nil || init["serverInfo"] == nil {
+	if init["protocolVersion"] != "2025-03-26" || init["capabilities"].(obj)["tools"] == nil || init["serverInfo"] == nil || !strings.Contains(fmt.Sprint(init["instructions"]), "bash") {
 		t.Fatal(init)
 	}
 	p.send(obj{"method": "notifications/initialized"})

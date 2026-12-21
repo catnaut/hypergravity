@@ -102,6 +102,7 @@ func dispatch(ctx context.Context, h Handler, f frame, call kernel.HostCaller) (
 			"protocolVersion": version,
 			"capabilities":    object{"tools": object{}},
 			"serverInfo":      object{"name": "hypergravity", "version": ServerVersion, "maxFrameBytes": frameLimit()},
+			"instructions":    h.ToolSpec().SystemPrompt(),
 		}, nil
 	case "ping":
 		return object{}, nil

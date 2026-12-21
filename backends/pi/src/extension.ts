@@ -45,17 +45,6 @@ interface ExtensionState {
 const DEFAULT_APPLE_IMAGE = "docker.io/library/debian:bookworm-slim";
 const SANDBOX_ENTRY_TYPE = "hypergravity-sandbox";
 
-/**
- * Programmatically derives the minimal system prompt solely from the runtime's
- * active tool spec (composed by Go kernel plugins). Unplugging a plugin removes
- * it from both the tool schema and the system prompt automatically.
- */
-export function composeSystemPrompt(tool: ToolSpec): string {
-  const parts = [`You are a coding agent with a single \`${tool.name}\` tool.`];
-  if (tool.description) parts.push(tool.description);
-  return parts.join("\n\n");
-}
-
 function splitShellArgs(raw: string): string[] {
   return [...raw.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3] ?? "");
 }
@@ -122,7 +111,6 @@ function wireExtension(pi: any, state: ExtensionState, enableCompaction: boolean
   };
 
   const bindTool = (primaryTool: ToolSpec, executionMode: "sequential" | "parallel") => {
-    state.systemPrompt = composeSystemPrompt(primaryTool);
     pi.registerTool({
       name: primaryTool.name,
       label: primaryTool.name,
@@ -211,7 +199,7 @@ export async function createHypergravityPiExtension(opts: HypergravityPiExtensio
   const enableCompaction = opts.cacheCompaction !== false;
   const state: ExtensionState = {
     client,
-    systemPrompt: composeSystemPrompt(primaryTool),
+    systemPrompt: client.instructions ?? "",
     maxWakeups: opts.maxWakeups ?? 32,
     pendingWakes: [],
     wakeups: 0,
@@ -285,6 +273,7 @@ export default function hypergravityPiExtension(pi: any): void {
         throw new Error("hypergravity daemon returned no tools from tools/list");
       }
       state.client = nextClient;
+      state.systemPrompt = nextClient.instructions ?? "";
       bindTool(primaryTool, cfg.executionMode);
       pi.setActiveTools([primaryTool.name]);
       ctx?.ui?.setStatus?.("sandbox", formatStatus(cfg));

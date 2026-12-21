@@ -178,6 +178,7 @@ export class HypergravityClient {
   private maxFrameBytes: number;
   private nextId = 1;
   private activeHostCalls = 0;
+  private serverInstructions?: string;
   private closed = false;
   private closePromise: Promise<void> | null = null;
   private fatalErr: Error | null = null;
@@ -309,13 +310,21 @@ export class HypergravityClient {
     });
   }
 
+  /** Upstream system prompt instructions returned by MCP `initialize`. */
+  get instructions(): string | undefined {
+    return this.serverInstructions;
+  }
+
   async initialize(): Promise<void> {
-    const res = await this.request<{ serverInfo?: { maxFrameBytes?: number } }>("initialize", {
+    const res = await this.request<{ serverInfo?: { maxFrameBytes?: number }; instructions?: string }>("initialize", {
       protocolVersion: "2024-11-05",
     });
     const serverCap = res?.serverInfo?.maxFrameBytes;
     if (!this.explicitMaxFrameBytes && typeof serverCap === "number" && serverCap > 0) {
       this.maxFrameBytes = serverCap;
+    }
+    if (typeof res?.instructions === "string" && res.instructions.length > 0) {
+      this.serverInstructions = res.instructions;
     }
     this.sendLine({ jsonrpc: "2.0", method: "notifications/initialized" });
   }

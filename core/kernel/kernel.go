@@ -96,6 +96,14 @@ type ToolSpec struct {
 	Params      []ParamSpec `json:"params"`
 }
 
+// SystemPrompt returns the minimal, plugin-composed system prompt exposed via MCP initialize.instructions.
+func (s ToolSpec) SystemPrompt() string {
+	if s.Description == "" {
+		return fmt.Sprintf("You are a coding agent with a single `%s` tool.", s.Name)
+	}
+	return fmt.Sprintf("You are a coding agent with a single `%s` tool.\n\n%s", s.Name, s.Description)
+}
+
 func (s ToolSpec) InputSchema() map[string]any {
 	props := make(map[string]any, len(s.Params))
 	var required []string

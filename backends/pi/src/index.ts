@@ -17,7 +17,6 @@ export {
 } from "./env.js";
 export {
   default as hypergravityPiExtension,
-  composeSystemPrompt,
   createHypergravityPiExtension,
   type HypergravityPiExtensionOptions,
 } from "./extension.js";
