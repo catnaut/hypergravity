@@ -873,56 +873,45 @@ struct HygEnvApple {
         header.append(0x0A)
         try writeAll(fd: fd, data: header)
 
-        // Bridge STDIN_FILENO -> socket, and socket -> STDOUT_FILENO in full duplex.
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        var buf = [UInt8](repeating: 0, count: 65536)
-                        while true {
-                            let n = Darwin.read(STDIN_FILENO, &buf, buf.count)
-                            if n > 0 {
-                                if (try? writeAll(fd: fd, data: Data(bytes: buf, count: n))) == nil {
-                                    break
-                                }
-                            } else if n == 0 {
-                                _ = Darwin.shutdown(fd, SHUT_WR)
-                                break
-                            } else if errno == EINTR {
-                                continue
-                            } else {
-                                break
-                            }
-                        }
-                        cont.resume()
+        // Pump STDIN -> socket in the background; return immediately when remote stdout closes.
+        DispatchQueue.global(qos: .userInitiated).async {
+            var buf = [UInt8](repeating: 0, count: 65536)
+            while true {
+                let n = Darwin.read(STDIN_FILENO, &buf, buf.count)
+                if n > 0 {
+                    if (try? writeAll(fd: fd, data: Data(bytes: buf, count: n))) == nil {
+                        break
                     }
+                } else if n == 0 {
+                    _ = Darwin.shutdown(fd, SHUT_WR)
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    break
                 }
             }
-            group.addTask {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        var buf = [UInt8](repeating: 0, count: 65536)
-                        while true {
-                            let n = Darwin.read(fd, &buf, buf.count)
-                            if n > 0 {
-                                if (try? writeAll(fd: STDOUT_FILENO, data: Data(bytes: buf, count: n))) == nil {
-                                    break
-                                }
-                            } else if n == 0 {
-                                break
-                            } else if errno == EINTR {
-                                continue
-                            } else {
-                                break
-                            }
+        }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var buf = [UInt8](repeating: 0, count: 65536)
+                while true {
+                    let n = Darwin.read(fd, &buf, buf.count)
+                    if n > 0 {
+                        if (try? writeAll(fd: STDOUT_FILENO, data: Data(bytes: buf, count: n))) == nil {
+                            break
                         }
-                        cont.resume()
+                    } else if n == 0 {
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else {
+                        break
                     }
                 }
+                cont.resume()
             }
-            // Exit as soon as remote stdout closes (guest hyg daemon exited).
-            await group.next()
-            group.cancelAll()
         }
         return 0
     }
