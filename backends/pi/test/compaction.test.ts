@@ -190,9 +190,9 @@ test("real Pi 1.10.0 loads standalone TS extension without node_modules, runs ba
         additionalExtensionPaths: [extPath],
       },
       extensionFlagValues: new Map<string, boolean | string>([
-        ["hyg-bin", binary],
-        ["hyg-args", "--no-meter"],
-        ["hyg-parallel", true],
+        ["sandbox-bin", binary],
+        ["sandbox-args", "--no-meter"],
+        ["sandbox-parallel", true],
       ]),
     });
 

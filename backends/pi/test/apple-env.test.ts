@@ -13,6 +13,8 @@ test(
   "Apple Containerization microVM runs hyg-linux-arm64 daemon with env isolation, imgcat, alarm, reverse host-call, and full cleanup",
   { skip: !runAppleE2E },
   async () => {
+    const containersDir = join(homedir(), ".cache/hypergravity/apple-env/containers");
+    const beforeContainers = new Set(existsSync(containersDir) ? readdirSync(containersDir) : []);
     const ws = mkdtempSync(join(tmpdir(), "hyg-apple-e2e-"));
     writeFileSync(join(ws, "host.txt"), "from-host\n");
     process.env.HYPERGRAVITY_TEST_HOST_SECRET = "must-not-enter-vm";
@@ -75,17 +77,18 @@ test(
       rmSync(ws, { recursive: true, force: true });
     }
 
-    const containersDir = join(homedir(), ".cache/hypergravity/apple-env/containers");
-    const leftover = existsSync(containersDir) ? readdirSync(containersDir) : [];
-    assert.equal(leftover.length, 0, `leaked microVM container dirs: ${leftover}`);
+    const leaked = (existsSync(containersDir) ? readdirSync(containersDir) : []).filter((d) => !beforeContainers.has(d));
+    assert.deepEqual(leaked, [], `leaked microVM container dirs: ${leaked}`);
   },
 );
 
 test(
-  "Pi TUI /hyg command hot-switches between local shell and Apple Debian microVM and updates footer status",
+  "Pi TUI /sandbox command hot-switches between local shell and Apple Debian microVM and updates footer status",
   { skip: !runAppleE2E },
   async () => {
     const piPkg: any = await import("@earendil-works/pi-coding-agent");
+    const containersDir = join(homedir(), ".cache/hypergravity/apple-env/containers");
+    const beforeContainers = new Set(existsSync(containersDir) ? readdirSync(containersDir) : []);
     const ws = mkdtempSync(join(tmpdir(), "hyg-tui-ws-"));
     const agentDir = mkdtempSync(join(tmpdir(), "hyg-tui-agent-"));
     const statuses: (string | undefined)[] = [];
@@ -103,7 +106,7 @@ test(
           additionalExtensionPaths: [resolve(repoRoot, "backends/pi/src/extension.ts")],
         },
         extensionFlagValues: new Map<string, boolean | string>([
-          ["hyg-bin", resolve(repoRoot, "dist/bin/hyg")],
+          ["sandbox-bin", resolve(repoRoot, "dist/bin/hyg")],
         ]),
       });
       const { session } = await piPkg.createAgentSessionFromServices({
@@ -123,8 +126,8 @@ test(
       try {
         await session.bindExtensions({ uiContext: uiCtx.ui });
         const runner = session.extensionRunner!;
-        const cmd = runner.getCommand("hyg");
-        assert.ok(cmd, "expected /hyg command to be registered in Pi TUI");
+        const cmd = runner.getCommand("sandbox");
+        assert.ok(cmd, "expected /sandbox command to be registered in Pi TUI");
 
         // 1. Starts in local mode (Darwin on macOS).
         const runBash = async (command: string) => {
@@ -134,23 +137,22 @@ test(
         };
         assert.match(await runBash("uname -s"), /Darwin/);
 
-        // 2. `/hyg offline` hot-switches into Apple Debian microVM (offline) and updates status bar.
+        // 2. `/sandbox offline` hot-switches into Apple Debian microVM (offline) and updates status bar.
         await cmd.handler("offline", uiCtx);
         assert.match(await runBash("uname -s"), /Linux/);
-        assert.match(statuses.at(-1) ?? "", /^hyg: apple \(debian:bookworm-slim .*offline\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \(debian:bookworm-slim .*offline\)$/);
 
-        // 3. Interactive `/hyg` menu (select option 0 = switch back to Local) destroys microVM & reclaims RAM.
+        // 3. Interactive `/sandbox` menu (select option 0 = switch back to Local) destroys microVM & reclaims RAM.
         await cmd.handler("", uiCtx);
         assert.match(await runBash("uname -s"), /Darwin/);
-        assert.equal(statuses.at(-1), "hyg: local");
+        assert.equal(statuses.at(-1), "sandbox: local");
       } finally {
         await session.extensionRunner?.emit({ type: "session_shutdown", reason: "quit" });
         session.dispose();
       }
 
-      const containersDir = join(homedir(), ".cache/hypergravity/apple-env/containers");
-      const leftover = existsSync(containersDir) ? readdirSync(containersDir) : [];
-      assert.equal(leftover.length, 0, `leaked microVM dirs after TUI switch: ${leftover}`);
+      const leaked = (existsSync(containersDir) ? readdirSync(containersDir) : []).filter((d) => !beforeContainers.has(d));
+      assert.deepEqual(leaked, [], `leaked microVM dirs after TUI switch: ${leaked}`);
     } finally {
       rmSync(ws, { recursive: true, force: true });
       rmSync(agentDir, { recursive: true, force: true });

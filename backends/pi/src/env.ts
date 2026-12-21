@@ -54,6 +54,14 @@ function defaultDistBinDir(): string {
   return resolve(import.meta.dirname, "../../../dist/bin");
 }
 
+function resolveLocalBinary(explicit?: string): string | undefined {
+  if (explicit) return explicit;
+  if (process.env.HYPERGRAVITY_BIN) return process.env.HYPERGRAVITY_BIN;
+  const repoBin = join(defaultDistBinDir(), "hyg");
+  if (existsSync(repoBin)) return repoBin;
+  return undefined;
+}
+
 function resolveAppleEnvBinary(explicit?: string): string {
   if (explicit) return explicit;
   if (process.env.HYPERGRAVITY_ENV_APPLE_BIN) return process.env.HYPERGRAVITY_ENV_APPLE_BIN;
@@ -84,7 +92,7 @@ export function resolveEnvLaunch(
 ): Pick<HypergravityClientOptions, "command" | "binary" | "args" | "cwd"> {
   if (env.type === "local") {
     return {
-      binary: env.binary,
+      binary: resolveLocalBinary(env.binary),
       args: env.args,
       cwd: env.cwd,
     };

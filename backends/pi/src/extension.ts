@@ -44,9 +44,9 @@ function shortImageName(image: string): string {
 }
 
 function formatStatus(cfg: RuntimeConfig): string {
-  if (cfg.env === "local") return "hyg: local";
+  if (cfg.env === "local") return "sandbox: local";
   const net = cfg.network ? "net" : "offline";
-  return `hyg: apple (${shortImageName(cfg.image)} · ${cfg.memoryMB}M · ${cfg.cpus}c · ${net})`;
+  return `sandbox: apple (${shortImageName(cfg.image)} · ${cfg.memoryMB}M · ${cfg.cpus}c · ${net})`;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number, min: number): number {
@@ -69,7 +69,7 @@ function wireExtension(pi: any, state: ExtensionState, enableCompaction: boolean
     state.wakeups = 0;
     const prev = state.client;
     state.client = null;
-    ctx?.ui?.setStatus?.("hyg", undefined);
+    ctx?.ui?.setStatus?.("sandbox", undefined);
     if (prev) await prev.close();
   };
 
@@ -176,16 +176,16 @@ export async function createHypergravityPiExtension(opts: HypergravityPiExtensio
 
 /**
  * Standard Pi 1.10.0+ extension entrypoint (`pi install` / `pi -e`).
- * Includes the interactive `/hyg` TUI command and status bar for switching between
+ * Includes the interactive `/sandbox` TUI command and status bar for switching between
  * local execution and Apple Containerization Debian microVMs on the fly.
  */
 export default function hypergravityPiExtension(pi: any): void {
-  pi.registerFlag("hyg-env", { description: "Execution env: local | apple (default: HYPERGRAVITY_ENV or 'local')", type: "string" });
-  pi.registerFlag("hyg-bin", { description: "Path to local hyg binary (default: HYPERGRAVITY_BIN or 'hyg')", type: "string" });
-  pi.registerFlag("hyg-args", { description: "Extra flags passed to `hyg daemon` (use --hyg-args='...')", type: "string" });
-  pi.registerFlag("hyg-image", { description: "OCI image for Apple sandbox (default: debian:bookworm-slim)", type: "string" });
-  pi.registerFlag("hyg-max-wakeups", { description: "Maximum alarm wakeups per turn (default: 32)", type: "string" });
-  pi.registerFlag("hyg-parallel", { description: "Enable parallel bash execution mode", type: "boolean", default: false });
+  pi.registerFlag("sandbox", { description: "Execution environment: local | apple (default: HYPERGRAVITY_ENV or 'local')", type: "string" });
+  pi.registerFlag("sandbox-image", { description: "OCI image for Apple sandbox (default: debian:bookworm-slim)", type: "string" });
+  pi.registerFlag("sandbox-bin", { description: "Path to local runtime binary (default: HYPERGRAVITY_BIN or dist/bin/hyg)", type: "string" });
+  pi.registerFlag("sandbox-args", { description: "Extra flags passed to the runtime daemon (use --sandbox-args='...')", type: "string" });
+  pi.registerFlag("sandbox-max-wakeups", { description: "Maximum alarm wakeups per turn (default: 32)", type: "string" });
+  pi.registerFlag("sandbox-parallel", { description: "Enable parallel bash execution mode", type: "boolean", default: false });
 
   const state: ExtensionState = { client: null, maxWakeups: 32, pendingWakes: [], wakeups: 0 };
   const { closeClient, registerPrimaryTool } = wireExtension(pi, state, true);
@@ -215,7 +215,7 @@ export default function hypergravityPiExtension(pi: any): void {
             network: cfg.network,
             args: cfg.args,
           })
-        : { binary: cfg.binary, args: cfg.args };
+        : resolveEnvLaunch({ type: "local", binary: cfg.binary, args: cfg.args });
 
     const nextClient = new HypergravityClient(clientOpts);
     try {
@@ -227,7 +227,7 @@ export default function hypergravityPiExtension(pi: any): void {
       state.client = nextClient;
       registerPrimaryTool(primaryTool, cfg.executionMode);
       pi.setActiveTools([primaryTool.name]);
-      ctx?.ui?.setStatus?.("hyg", formatStatus(cfg));
+      ctx?.ui?.setStatus?.("sandbox", formatStatus(cfg));
     } catch (err) {
       await nextClient.close();
       throw err;
@@ -239,7 +239,7 @@ export default function hypergravityPiExtension(pi: any): void {
     cfg = { ...cfg, ...patch };
     try {
       await connect(ctx);
-      ctx?.ui?.notify?.(`Hypergravity ready — ${formatStatus(cfg)}`, "info");
+      ctx?.ui?.notify?.(`Sandbox ready — ${formatStatus(cfg)}`, "info");
     } catch (err) {
       cfg = prev;
       try {
@@ -248,37 +248,37 @@ export default function hypergravityPiExtension(pi: any): void {
         // Keep error surfacing on the requested switch.
       }
       const msg = err instanceof Error ? err.message : String(err);
-      ctx?.ui?.notify?.(`Hypergravity switch failed: ${msg}`, "error");
+      ctx?.ui?.notify?.(`Sandbox switch failed: ${msg}`, "error");
     }
   };
 
   pi.on("session_start", async (_ev: any, ctx: any) => {
-    const rawEnv = ((pi.getFlag("hyg-env") as string | undefined) || process.env.HYPERGRAVITY_ENV || "local").trim();
+    const rawEnv = ((pi.getFlag("sandbox") as string | undefined) || process.env.HYPERGRAVITY_ENV || "local").trim();
     if (rawEnv !== "local" && rawEnv !== "apple") {
-      throw new Error(`unsupported --hyg-env value: ${rawEnv} (expected "local" or "apple")`);
+      throw new Error(`unsupported --sandbox value: ${rawEnv} (expected "local" or "apple")`);
     }
-    const rawWake = pi.getFlag("hyg-max-wakeups") as string | undefined;
+    const rawWake = pi.getFlag("sandbox-max-wakeups") as string | undefined;
     if (rawWake !== undefined && rawWake.trim() !== "") {
       const parsed = Number(rawWake);
       if (!Number.isInteger(parsed) || parsed < 0) {
-        throw new Error(`invalid --hyg-max-wakeups value: ${rawWake}`);
+        throw new Error(`invalid --sandbox-max-wakeups value: ${rawWake}`);
       }
       state.maxWakeups = parsed;
     } else {
       state.maxWakeups = 32;
     }
 
-    const flagArgs = pi.getFlag("hyg-args") as string | undefined;
+    const flagArgs = pi.getFlag("sandbox-args") as string | undefined;
     cfg = {
       env: rawEnv,
-      binary: (pi.getFlag("hyg-bin") as string | undefined) || process.env.HYPERGRAVITY_BIN,
+      binary: (pi.getFlag("sandbox-bin") as string | undefined) || process.env.HYPERGRAVITY_BIN,
       args: splitShellArgs(flagArgs !== undefined ? flagArgs : (process.env.HYPERGRAVITY_ARGS ?? "")),
       image:
-        (pi.getFlag("hyg-image") as string | undefined) || process.env.HYPERGRAVITY_IMAGE || DEFAULT_APPLE_IMAGE,
+        (pi.getFlag("sandbox-image") as string | undefined) || process.env.HYPERGRAVITY_IMAGE || DEFAULT_APPLE_IMAGE,
       memoryMB: parsePositiveInt(process.env.HYPERGRAVITY_MEMORY, 1024, 128),
       cpus: parsePositiveInt(process.env.HYPERGRAVITY_CPUS, 2, 1),
       network: process.env.HYPERGRAVITY_NO_NET !== "1",
-      executionMode: pi.getFlag("hyg-parallel") === true ? "parallel" : "sequential",
+      executionMode: pi.getFlag("sandbox-parallel") === true ? "parallel" : "sequential",
       workspace: typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd(),
     };
 
@@ -286,8 +286,8 @@ export default function hypergravityPiExtension(pi: any): void {
   });
 
   if (typeof pi.registerCommand === "function") {
-    pi.registerCommand("hyg", {
-      description: "Configure Hypergravity runtime (local / Apple Debian microVM, memory, CPU, network, restart)",
+    pi.registerCommand("sandbox", {
+      description: "Configure execution sandbox (local / Apple Debian microVM, memory, CPU, network, restart)",
       getArgumentCompletions: (prefix: string) =>
         ["local", "apple", "offline", "restart", "status"]
           .filter((s) => s.startsWith(prefix))
@@ -315,7 +315,7 @@ export default function hypergravityPiExtension(pi: any): void {
           return;
         }
         if (!ctx?.ui?.select) {
-          ctx?.ui?.notify?.(`Usage: /hyg [local | apple | offline | restart | status] (${formatStatus(cfg)})`, "info");
+          ctx?.ui?.notify?.(`Usage: /sandbox [local | apple | offline | restart | status] (${formatStatus(cfg)})`, "info");
           return;
         }
 
@@ -360,11 +360,11 @@ export default function hypergravityPiExtension(pi: any): void {
         }
 
         items.push({
-          label: cfg.env === "apple" ? "Restart Apple microVM (reclaim RAM & reset rootfs)" : "Restart local daemon",
+          label: cfg.env === "apple" ? "Restart Apple microVM (reclaim RAM & reset rootfs)" : "Restart local runtime",
           run: () => applyUpdate(ctx, {}),
         });
 
-        const picked = await ctx.ui.select(`Hypergravity (${formatStatus(cfg)})`, items.map((i) => i.label));
+        const picked = await ctx.ui.select(`Sandbox (${formatStatus(cfg)})`, items.map((i) => i.label));
         const selected = items.find((i) => i.label === picked);
         if (selected) await selected.run();
       },
