@@ -284,6 +284,7 @@ struct Options {
     var mounts: [MountSpec] = []
     var env: [String] = []
     var network: Bool = true
+    var fsType: String = "xfs"
     var rosetta: Bool = false
     var useInit: Bool = false
     var command: [String] = []
@@ -331,6 +332,7 @@ struct Options {
           --cwd <dir>             Working directory inside guest (default: /workspace)
           --env <K=V>             Guest environment variable (repeatable; host env is never forwarded)
           --no-net                Disable networking inside the microVM
+          --fs <xfs|ext4>         Container root filesystem (default: xfs with CoW reflink)
           --rosetta               Enable Rosetta x86_64 emulation
           --init                  Run tiny init inside container
           -h, --help              Show this help
@@ -392,6 +394,12 @@ struct Options {
                 opts.env.append(try nextValue(arg))
             case "--no-net":
                 opts.network = false
+            case "--fs":
+                let raw = try nextValue(arg).lowercased()
+                guard raw == "xfs" || raw == "ext4" else {
+                    throw CLIError("invalid --fs value '\(raw)' (expected xfs or ext4)")
+                }
+                opts.fsType = raw
             case "--rosetta":
                 opts.rosetta = true
             case "--init":
@@ -472,6 +480,7 @@ struct Options {
             "--cpus", String(cpus),
             "--memory", String(memoryMB),
             "--cwd", cwd,
+            "--fs", fsType,
         ]
         if let kernel { out.append(contentsOf: ["--kernel", kernel]) }
         if !network { out.append("--no-net") }
@@ -550,6 +559,129 @@ func buildManager(_ opts: Options) async throws -> (ContainerManager, Bool) {
         snapshots: snapshots
     )
     return (manager, network != nil)
+}
+
+/// Unpacks an OCI image once to a sparse native XFS v5 (reflink=1) or ext4 snapshot and APFS-CoW clones it (<1ms).
+func prepareCoWRootfs(
+    manager: inout ContainerManager,
+    storeDir: String,
+    containerID: String,
+    image: Containerization.Image,
+    fsType: String,
+    capacityBytes: UInt64 = 8.gib()
+) async throws -> Containerization.Mount {
+    let fm = FileManager.default
+    let storeURL = URL(fileURLWithPath: storeDir)
+    let snapDir = storeURL.appendingPathComponent("snapshots-cow")
+    try fm.createDirectory(at: snapDir, withIntermediateDirectories: true)
+
+    let digestKey = image.digest.replacingOccurrences(of: ":", with: "-")
+    var activeFS = fsType
+    var baseURL = snapDir.appendingPathComponent("\(digestKey).\(activeFS)")
+
+    if !fm.fileExists(atPath: baseURL.path) {
+        let lockPath = snapDir.appendingPathComponent("\(digestKey)-\(activeFS).lock").path
+        let lockFD = Darwin.open(lockPath, O_CREAT | O_RDWR | O_EXLOCK, 0o600)
+        defer { if lockFD >= 0 { Darwin.close(lockFD) } }
+
+        if !fm.fileExists(atPath: baseURL.path) {
+            if activeFS == "xfs" {
+                do {
+                    try await buildXfsSnapshot(
+                        manager: &manager,
+                        storeURL: storeURL,
+                        image: image,
+                        destination: baseURL,
+                        ext4CapacityBytes: capacityBytes
+                    )
+                } catch {
+                    writeStderr("hyg-env-apple: warning: XFS snapshot build failed (\(error)); falling back to ext4\n")
+                    activeFS = "ext4"
+                    baseURL = snapDir.appendingPathComponent("\(digestKey).ext4")
+                }
+            }
+            if activeFS == "ext4" && !fm.fileExists(atPath: baseURL.path) {
+                let tmpURL = snapDir.appendingPathComponent("\(digestKey)-\(UUID().uuidString).tmp.ext4")
+                defer { try? fm.removeItem(at: tmpURL) }
+                let unpacker = EXT4Unpacker(capacityInBytes: capacityBytes)
+                _ = try await unpacker.unpack(image, for: .current, at: tmpURL)
+                try fm.moveItem(at: tmpURL, to: baseURL)
+            }
+        }
+    }
+
+    let containerDir = storeURL.appendingPathComponent("containers").appendingPathComponent(containerID)
+    try fm.createDirectory(at: containerDir, withIntermediateDirectories: true)
+    let rootfsURL = containerDir.appendingPathComponent("rootfs.\(activeFS)")
+    if Darwin.clonefile(baseURL.path, rootfsURL.path, 0) != 0 {
+        try fm.copyItem(at: baseURL, to: rootfsURL)
+    }
+    return Containerization.Mount.block(format: activeFS, source: rootfsURL.path, destination: "/", options: [])
+}
+
+/// Converts an unpacked OCI image into a cached 16 GiB sparse XFS v5 (reflink=1) rootfs once via a helper microVM.
+private func buildXfsSnapshot(
+    manager: inout ContainerManager,
+    storeURL: URL,
+    image: Containerization.Image,
+    destination: URL,
+    ext4CapacityBytes: UInt64
+) async throws {
+    let fm = FileManager.default
+    let convID = "hyg-mkxfs-\(UUID().uuidString.prefix(8).lowercased())"
+    let convDir = storeURL.appendingPathComponent("containers").appendingPathComponent(convID)
+    try fm.createDirectory(at: convDir, withIntermediateDirectories: true)
+    defer { try? manager.delete(convID) }
+
+    let tmpExt4 = convDir.appendingPathComponent("src.ext4")
+    let unpacker = EXT4Unpacker(capacityInBytes: ext4CapacityBytes)
+    _ = try await unpacker.unpack(image, for: .current, at: tmpExt4)
+
+    let tmpXfs = destination.deletingLastPathComponent()
+        .appendingPathComponent("\(destination.lastPathComponent).\(UUID().uuidString).tmp")
+    defer { try? fm.removeItem(at: tmpXfs) }
+    try XfsTemplate.writeEmpty16GiB(to: tmpXfs.path)
+
+    let srcMount = Containerization.Mount.block(format: "ext4", source: tmpExt4.path, destination: "/", options: ["ro"])
+    let dstMount = Containerization.Mount.block(format: "xfs", source: tmpXfs.path, destination: "/.hyg-xfs-dst", options: [])
+
+    let copyScript = """
+        for p in /*; do
+          case "$p" in
+            /proc|/sys|/dev|/run|/tmp|/.hyg-xfs-dst) ;;
+            *) cp -a "$p" /.hyg-xfs-dst/ ;;
+          esac
+        done
+        mkdir -p /.hyg-xfs-dst/proc /.hyg-xfs-dst/sys /.hyg-xfs-dst/dev /.hyg-xfs-dst/run /.hyg-xfs-dst/tmp /.hyg-xfs-dst/workspace /.hyg-xfs-dst/host
+        chmod 1777 /.hyg-xfs-dst/tmp
+        sync
+        """
+
+    let conv = try await manager.create(
+        convID,
+        image: image,
+        rootfs: srcMount,
+        networking: false,
+        vm: VMResources(cpus: 2, memoryInBytes: 512.mib() + VMResources.guestMemoryOverhead)
+    ) { config in
+        config.cpus = 2
+        config.memoryInBytes = 512.mib()
+        config.process.terminal = false
+        config.process.workingDirectory = "/"
+        config.process.environmentVariables = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+        config.process.arguments = ["/bin/sh", "-e", "-c", copyScript]
+        config.mounts.append(dstMount)
+    }
+
+    try await conv.create()
+    try await conv.start()
+    let status = try await conv.wait()
+    try await conv.stop()
+
+    guard status.exitCode == 0 else {
+        throw CLIError("XFS rootfs conversion exited with status \(status.exitCode)")
+    }
+    try fm.moveItem(at: tmpXfs, to: destination)
 }
 
 func configureContainerBase(
@@ -638,9 +770,18 @@ struct HygEnvApple {
         let stdoutWriter = FDWriter(fd: STDOUT_FILENO)
         let stderrWriter = FDWriter(fd: STDERR_FILENO)
 
+        let rootfs = try await prepareCoWRootfs(
+            manager: &manager,
+            storeDir: opts.storeDir,
+            containerID: containerID,
+            image: image,
+            fsType: opts.fsType
+        )
+
         let container = try await manager.create(
             containerID,
             image: image,
+            rootfs: rootfs,
             networking: hasNetwork,
             vm: VMResources(cpus: opts.cpus, memoryInBytes: opts.memoryMB.mib() + VMResources.guestMemoryOverhead)
         ) { config in
@@ -698,9 +839,18 @@ struct HygEnvApple {
         let image = try await manager.imageStore.get(reference: opts.image, pull: true)
         let containerID = "hyg-shared-\(name)-\(UUID().uuidString.prefix(6).lowercased())"
 
+        let rootfs = try await prepareCoWRootfs(
+            manager: &manager,
+            storeDir: opts.storeDir,
+            containerID: containerID,
+            image: image,
+            fsType: opts.fsType
+        )
+
         let container = try await manager.create(
             containerID,
             image: image,
+            rootfs: rootfs,
             networking: hasNetwork,
             vm: VMResources(cpus: opts.cpus, memoryInBytes: opts.memoryMB.mib() + VMResources.guestMemoryOverhead)
         ) { config in
@@ -717,7 +867,9 @@ struct HygEnvApple {
         try await container.create()
         try await container.start()
 
-        let wsMount = opts.mounts.first(where: { $0.destination == opts.cwd })?.source ?? opts.mounts.last?.source ?? ""
+        let wsMount = opts.mounts.first(where: { $0.destination == "/host" })?.source
+            ?? opts.mounts.first(where: { $0.destination == opts.cwd })?.source
+            ?? ""
         let info = SandboxInfo(
             name: name,
             pid: Darwin.getpid(),

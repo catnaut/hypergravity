@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/catnaut/hypergravity/core/kernel"
@@ -124,5 +125,17 @@ func TestConflictDetectionFailFast(t *testing.T) {
 	_, err = eng.Exec(context.Background(), kernel.Request{Command: "true"}, nil)
 	if !errors.Is(err, kernel.ErrNextCalledTwice) {
 		t.Fatalf("expected ErrNextCalledTwice, got %v", err)
+	}
+}
+
+func TestSystemPromptWithEnvNote(t *testing.T) {
+	leaf := func(*kernel.CallContext) error { return nil }
+	eng, err := kernel.NewEngine(leaf, nil, kernel.WithEnvNote("  Environment: Linux microVM (XFS).  "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := eng.Spec.SystemPrompt()
+	if !strings.Contains(sp, "single `bash` tool") || !strings.HasSuffix(sp, "\n\nEnvironment: Linux microVM (XFS).") {
+		t.Fatalf("unexpected system prompt: %q", sp)
 	}
 }

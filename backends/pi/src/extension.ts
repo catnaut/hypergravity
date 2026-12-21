@@ -9,9 +9,11 @@ import {
   loadUserConfig,
   saveUserConfig,
   type SandboxEnvKind,
+  type SandboxFsType,
   type SandboxSharingMode,
 } from "./config.js";
 import {
+  buildAppleEnvNote,
   listAppleSharedSandboxes,
   resolveEnvLaunch,
   resolveLocalBinary,
@@ -34,11 +36,13 @@ interface RuntimeConfig {
   binary?: string;
   args: string[];
   image: string;
+  fs: SandboxFsType;
+  hostMount: boolean;
   memoryMB: number;
   cpus: number;
   network: boolean;
   executionMode: "sequential" | "parallel";
-  workspace: string;
+  hostDir: string;
 }
 
 interface PersistedSandboxConfig {
@@ -46,6 +50,8 @@ interface PersistedSandboxConfig {
   mode?: SandboxSharingMode;
   sharedName?: string;
   image?: string;
+  fs?: SandboxFsType;
+  hostMount?: boolean;
   memoryMB?: number;
   cpus?: number;
   network?: boolean;
@@ -85,7 +91,8 @@ function formatStatus(cfg: RuntimeConfig, lifecycle: "idle" | "starting" | "runn
   if (cfg.env === "local") return lifecycle === "idle" ? "sandbox: local · idle" : "sandbox: local";
   const net = cfg.network ? "net" : "offline";
   const tag = cfg.mode === "shared" ? `shared:${cfg.sharedName}` : "new";
-  return `sandbox: apple [${tag}] · ${lifecycle} (${shortImageName(cfg.image)} · ${cfg.memoryMB}M · ${cfg.cpus}c · ${net})`;
+  const host = cfg.hostMount ? " · /host" : "";
+  return `sandbox: apple [${tag}] · ${lifecycle} (${shortImageName(cfg.image)} · ${cfg.fs} · ${cfg.memoryMB}M · ${cfg.cpus}c · ${net}${host})`;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number, min: number): number {
@@ -116,11 +123,19 @@ function saveSessionSandbox(pi: any, cfg: RuntimeConfig): void {
     mode: cfg.mode,
     sharedName: cfg.sharedName,
     image: cfg.image,
+    fs: cfg.fs,
+    hostMount: cfg.hostMount,
     memoryMB: cfg.memoryMB,
     cpus: cfg.cpus,
     network: cfg.network,
   };
   pi.appendEntry(SANDBOX_ENTRY_TYPE, data);
+}
+
+function buildProbeArgs(cfg: RuntimeConfig): string[] {
+  if (cfg.env !== "apple") return [...cfg.args];
+  const note = buildAppleEnvNote({ fs: cfg.fs, hostMountPath: cfg.hostMount ? "/host" : false });
+  return ["--env-note", note, ...cfg.args];
 }
 
 /**
@@ -308,6 +323,8 @@ export default function hypergravityPiExtension(pi: any): void {
   pi.registerFlag("sandbox-args", { description: "Extra flags passed to the runtime daemon (use --sandbox-args='...')", type: "string" });
   pi.registerFlag("sandbox-max-wakeups", { description: "Maximum alarm wakeups per turn (default: 32)", type: "string" });
   pi.registerFlag("sandbox-parallel", { description: "Enable parallel bash execution mode", type: "boolean", default: false });
+  pi.registerFlag("sandbox-fs", { description: "Apple sandbox root filesystem: xfs | ext4 (default: xfs)", type: "string" });
+  pi.registerFlag("sandbox-no-host", { description: "Do not mount host directory at /host inside Apple sandbox", type: "boolean", default: false });
 
   let cfg: RuntimeConfig = {
     env: "local",
@@ -315,11 +332,13 @@ export default function hypergravityPiExtension(pi: any): void {
     sharedName: "default",
     args: [],
     image: DEFAULT_APPLE_IMAGE,
+    fs: "xfs",
+    hostMount: true,
     memoryMB: 1024,
     cpus: 2,
     network: true,
     executionMode: "sequential",
-    workspace: process.cwd(),
+    hostDir: process.cwd(),
   };
   let lastCtx: any = null;
   let primaryToolSpec: ToolSpec = FALLBACK_BASH_SPEC;
@@ -343,8 +362,9 @@ export default function hypergravityPiExtension(pi: any): void {
           type: "apple",
           mode: cfg.mode,
           sharedName: cfg.sharedName,
-          workspace: cfg.workspace,
+          hostDir: cfg.hostMount ? cfg.hostDir : false,
           image: cfg.image,
+          fs: cfg.fs,
           memoryMB: cfg.memoryMB,
           cpus: cfg.cpus,
           network: cfg.network,
@@ -395,6 +415,11 @@ export default function hypergravityPiExtension(pi: any): void {
     await closeClient(ctx);
     cfg = { ...cfg, ...patch };
     saveSessionSandbox(pi, cfg);
+    const probed = await probeUpstreamSpec(cfg.binary, buildProbeArgs(cfg));
+    if (probed) {
+      primaryToolSpec = probed.tool;
+      state.systemPrompt = probed.instructions;
+    }
     setStatus("idle", ctx);
     if (opts.eager) {
       await ensureClient();
@@ -442,6 +467,22 @@ export default function hypergravityPiExtension(pi: any): void {
 
     const flagArgs = pi.getFlag("sandbox-args") as string | undefined;
     const flagImage = pi.getFlag("sandbox-image") as string | undefined;
+    const flagFs = (pi.getFlag("sandbox-fs") as string | undefined)?.trim().toLowerCase();
+    const chosenFs: SandboxFsType =
+      (preferSaved && (saved?.fs === "xfs" || saved?.fs === "ext4") ? saved.fs : undefined) ??
+      (flagFs === "xfs" || flagFs === "ext4" ? flagFs : undefined) ??
+      (process.env.HYPERGRAVITY_FS === "ext4" ? "ext4" : process.env.HYPERGRAVITY_FS === "xfs" ? "xfs" : undefined) ??
+      userDefaults.fs ??
+      "xfs";
+    const chosenHostMount =
+      preferSaved && typeof saved?.hostMount === "boolean"
+        ? saved.hostMount
+        : pi.getFlag("sandbox-no-host") === true
+          ? false
+          : process.env.HYPERGRAVITY_NO_HOST === "1"
+            ? false
+            : (userDefaults.hostMount ?? true);
+
     cfg = {
       env: chosenEnv,
       mode: chosenMode,
@@ -454,6 +495,8 @@ export default function hypergravityPiExtension(pi: any): void {
         process.env.HYPERGRAVITY_IMAGE ||
         userDefaults.image ||
         DEFAULT_APPLE_IMAGE,
+      fs: chosenFs,
+      hostMount: chosenHostMount,
       memoryMB:
         (preferSaved && typeof saved?.memoryMB === "number" && saved.memoryMB >= 128 ? saved.memoryMB : undefined) ??
         parsePositiveInt(process.env.HYPERGRAVITY_MEMORY, userDefaults.memoryMB ?? 1024, 128),
@@ -467,11 +510,11 @@ export default function hypergravityPiExtension(pi: any): void {
             ? false
             : (userDefaults.network ?? true),
       executionMode: pi.getFlag("sandbox-parallel") === true ? "parallel" : "sequential",
-      workspace: typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd(),
+      hostDir: typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd(),
     };
 
     // Lazy creation: fetch upstream tool schema & instructions (~8ms) without booting any microVM!
-    const probed = await probeUpstreamSpec(cfg.binary, cfg.args);
+    const probed = await probeUpstreamSpec(cfg.binary, buildProbeArgs(cfg));
     if (probed) {
       primaryToolSpec = probed.tool;
       state.systemPrompt = probed.instructions;
@@ -493,7 +536,7 @@ export default function hypergravityPiExtension(pi: any): void {
     pi.registerCommand("sandbox", {
       description: "Manage execution sandbox (lazy Apple Debian microVM, shared/new, defaults, stop & reclaim RAM)",
       getArgumentCompletions: (prefix: string) =>
-        ["apple", "share", "local", "offline", "stop", "ls", "default", "status"]
+        ["apple", "share", "local", "offline", "host", "fs", "stop", "ls", "default", "status"]
           .filter((s) => s.startsWith(prefix))
           .map((value) => ({ value, label: value })),
       handler: async (rawArgs: string, ctx: any) => {
@@ -521,6 +564,16 @@ export default function hypergravityPiExtension(pi: any): void {
         if (sub === "share") {
           const name = arg || cfg.sharedName || "default";
           await applyConfig(ctx, { env: "apple", mode: "shared", sharedName: name });
+          return;
+        }
+        if (sub === "host") {
+          const next = arg === "on" ? true : arg === "off" ? false : !cfg.hostMount;
+          await applyConfig(ctx, { hostMount: next });
+          return;
+        }
+        if (sub === "fs") {
+          const next: SandboxFsType = arg === "ext4" ? "ext4" : arg === "xfs" ? "xfs" : cfg.fs === "xfs" ? "ext4" : "xfs";
+          await applyConfig(ctx, { fs: next });
           return;
         }
         if (sub === "stop") {
@@ -559,6 +612,8 @@ export default function hypergravityPiExtension(pi: any): void {
             mode: cfg.mode,
             sharedName: cfg.sharedName,
             image: cfg.image,
+            fs: cfg.fs,
+            hostMount: cfg.hostMount,
             memoryMB: cfg.memoryMB,
             cpus: cfg.cpus,
             network: cfg.network,
@@ -568,7 +623,7 @@ export default function hypergravityPiExtension(pi: any): void {
         }
         if (!ctx?.ui?.select) {
           ctx?.ui?.notify?.(
-            `Usage: /sandbox [apple | share <name> | local | offline | stop [name] | ls | default | status]`,
+            `Usage: /sandbox [apple | share <name> | local | offline | host [on|off] | fs [xfs|ext4] | stop [name] | ls | default | status]`,
             "info",
           );
           return;
@@ -613,6 +668,14 @@ export default function hypergravityPiExtension(pi: any): void {
             {
               label: `Network: ${cfg.network ? "Online -> Offline (--no-net)" : "Offline -> Online (vmnet)"}`,
               run: () => applyConfig(ctx, { network: !cfg.network }),
+            },
+            {
+              label: `Host mount (/host): ${cfg.hostMount ? "Mounted -> Disabled (air-gapped)" : "Disabled -> Mounted at /host"}`,
+              run: () => applyConfig(ctx, { hostMount: !cfg.hostMount }),
+            },
+            {
+              label: `Filesystem: ${cfg.fs === "xfs" ? "XFS (CoW reflink) -> ext4" : "ext4 -> XFS (CoW reflink)"}`,
+              run: () => applyConfig(ctx, { fs: cfg.fs === "xfs" ? "ext4" : "xfs" }),
             },
             {
               label: `Memory: ${cfg.memoryMB} MiB (change...)`,
@@ -689,6 +752,8 @@ export default function hypergravityPiExtension(pi: any): void {
               mode: cfg.mode,
               sharedName: cfg.sharedName,
               image: cfg.image,
+              fs: cfg.fs,
+              hostMount: cfg.hostMount,
               memoryMB: cfg.memoryMB,
               cpus: cfg.cpus,
               network: cfg.network,

@@ -22,7 +22,7 @@ test(
 
     const launch = resolveEnvLaunch({
       type: "apple",
-      workspace: ws,
+      hostDir: ws,
       image: process.env.HYPERGRAVITY_IMAGE || "docker.io/library/debian:bookworm-slim",
       cpus: 2,
       memoryMB: 512,
@@ -40,15 +40,28 @@ test(
       const tools = await client.listTools();
       assert.equal(tools.length, 1);
       assert.equal(tools[0].name, "bash");
+      assert.match(client.instructions ?? "", /XFS with CoW reflink/);
+      assert.match(client.instructions ?? "", /\/host \(virtiofs\)/);
 
-      // 1. Linux guest, workspace rw, and zero host secret leakage.
+      // 1. Default cwd is native Linux XFS (/workspace) with working CoW reflink; host files live explicitly at /host.
       const res = await client.callTool("bash", {
-        command:
-          'uname -s -m && cat /workspace/host.txt && echo "from-guest" > /workspace/guest.txt && echo "SECRET=${HYPERGRAVITY_TEST_HOST_SECRET:-CLEAN}"',
+        command: [
+          "uname -s -m",
+          "pwd",
+          "df -T /workspace | tail -1",
+          'test ! -e /workspace/host.txt && echo "WORKSPACE_NATIVE=OK"',
+          "dd if=/dev/urandom of=/workspace/src.bin bs=1M count=8 status=none && cp --reflink=always /workspace/src.bin /workspace/cow.bin && echo REFLINK=OK",
+          'cat /host/host.txt && echo "from-guest" > /host/guest.txt',
+          'echo "SECRET=${HYPERGRAVITY_TEST_HOST_SECRET:-CLEAN}"',
+        ].join(" && "),
       });
       assert.ok(!res.isError, JSON.stringify(res));
       const text = res.content.map((b) => b.text ?? "").join("\n");
       assert.match(text, /Linux aarch64/);
+      assert.match(text, /\/workspace/);
+      assert.match(text, /\bxfs\b/);
+      assert.match(text, /WORKSPACE_NATIVE=OK/);
+      assert.match(text, /REFLINK=OK/);
       assert.match(text, /from-host/);
       assert.match(text, /SECRET=CLEAN/);
       assert.equal(readFileSync(join(ws, "guest.txt"), "utf8").trim(), "from-guest");
@@ -142,11 +155,26 @@ test(
 
         // 2. `/sandbox offline` configures Apple Debian microVM lazily (idle until first bash call!).
         await cmd.handler("offline", uiCtx);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline\)$/);
-        assert.match(await runBash("uname -s"), /Linux/);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim .*offline\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim · xfs .*offline · \/host\)$/);
 
-        // 2b. System prompt is programmatically composed solely from active daemon plugins (no AGENTS.md, no <cwd>, no Pi docs).
+        // 2a. Upstream system prompt BEFORE lazy boot matches AFTER lazy boot byte-for-byte (KV-cache prefix stability!).
+        const spBeforeBoot = await runner.emitBeforeAgentStart(
+          { messageType: "user", prompt: "hi" },
+          {
+            selectedTools: ["bash"],
+            cwd: ws,
+            contextFiles: [{ path: join(ws, "AGENTS.md"), content: "should-not-inject-agents-md" }],
+            skills: [],
+          },
+        );
+        const promptBeforeBoot = spBeforeBoot.systemPromptOptions.forceSystemPrompt ?? "";
+        assert.match(promptBeforeBoot, /XFS with CoW reflink/);
+        assert.match(promptBeforeBoot, /\/host \(virtiofs\)/);
+
+        assert.match(await runBash("uname -s"), /Linux/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim · xfs .*offline · \/host\)$/);
+
+        // 2b. System prompt after live boot is identical to pre-boot probe (no AGENTS.md, no host path, no Pi docs).
         const spRes = await runner.emitBeforeAgentStart(
           { messageType: "user", prompt: "hi" },
           {
@@ -157,6 +185,7 @@ test(
           },
         );
         const forcedPrompt = spRes.systemPromptOptions.forceSystemPrompt ?? "";
+        assert.equal(forcedPrompt, promptBeforeBoot);
         assert.match(forcedPrompt, /single `bash` tool/);
         assert.match(forcedPrompt, /imgcat/);
         assert.doesNotMatch(forcedPrompt, /should-not-inject-agents-md/);
@@ -167,13 +196,13 @@ test(
         // 2c. Session persistence survives full `/reload` (re-binds Apple Debian offline microVM lazily!).
         await session.extensionRunner?.emit({ type: "session_shutdown", reason: "reload" });
         await session.extensionRunner?.emit({ type: "session_start", reason: "reload" });
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim · xfs .*offline · \/host\)$/);
         assert.match(await runBash("uname -s"), /Linux/);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim .*offline\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim · xfs .*offline · \/host\)$/);
 
         // 2d. `/sandbox stop` destroys microVM immediately -> back to idle (RAM reclaimed).
         await cmd.handler("stop", uiCtx);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim · xfs .*offline · \/host\)$/);
 
         // 3. `/sandbox local` switches back to local shell.
         await cmd.handler("local", uiCtx);
@@ -206,7 +235,7 @@ test(
       type: "apple",
       mode: "shared",
       sharedName: name,
-      workspace: ws,
+      hostDir: ws,
       image: process.env.HYPERGRAVITY_IMAGE || "docker.io/library/debian:bookworm-slim",
       cpus: 2,
       memoryMB: 512,
@@ -216,7 +245,7 @@ test(
       type: "apple",
       mode: "shared",
       sharedName: name,
-      workspace: ws,
+      hostDir: ws,
       image: process.env.HYPERGRAVITY_IMAGE || "docker.io/library/debian:bookworm-slim",
       cpus: 2,
       memoryMB: 512,
@@ -270,11 +299,13 @@ test("user default config round-trips cleanly", () => {
   const p = join(dir, "config.json");
   try {
     assert.deepEqual(loadUserConfig(p), {});
-    saveUserConfig({ env: "apple", mode: "shared", sharedName: "dev", memoryMB: 2048, cpus: 4, network: false }, p);
+    saveUserConfig({ env: "apple", mode: "shared", sharedName: "dev", fs: "xfs", hostMount: true, memoryMB: 2048, cpus: 4, network: false }, p);
     assert.deepEqual(loadUserConfig(p), {
       env: "apple",
       mode: "shared",
       sharedName: "dev",
+      fs: "xfs",
+      hostMount: true,
       memoryMB: 2048,
       cpus: 4,
       network: false,

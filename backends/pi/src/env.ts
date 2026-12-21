@@ -25,10 +25,20 @@ export interface AppleEnvOptions {
   readonly guestBinDir?: string;
   /** Filename of the Linux arm64 `hyg` binary inside guestBinDir (default: "hyg-linux-arm64"). */
   readonly guestBinName?: string;
-  /** Host workspace directory mounted into the microVM via virtiofs (default: process.cwd()). */
-  readonly workspace?: string;
-  /** Working directory inside the microVM (default: "/workspace"). */
+  /**
+   * Host directory mounted explicitly at `hostMountPath` (default "/host") via virtiofs.
+   * Defaults to `process.cwd()`. Pass `false` to disable host virtiofs mount entirely.
+   * Default working directory (`guestCwd`, "/workspace") always stays on native Linux FS.
+   */
+  readonly hostDir?: string | false;
+  /** Mount point inside the microVM for `hostDir` (default: "/host"). */
+  readonly hostMountPath?: string;
+  /** Default working directory on native Linux FS inside the microVM (default: "/workspace"). */
   readonly guestCwd?: string;
+  /** Container root filesystem inside the microVM (default: "xfs" with CoW reflink). */
+  readonly fs?: "xfs" | "ext4";
+  /** Optional override for the short environment note appended upstream to MCP initialize.instructions. */
+  readonly envNote?: string;
   /** OCI image reference (default: "docker.io/library/debian:bookworm-slim"). */
   readonly image?: string;
   /** Optional Linux arm64 vmlinux kernel path. */
@@ -104,6 +114,23 @@ function resolveGuestBinDir(explicitDir: string | undefined, binName: string): s
 }
 
 /**
+ * Builds the minimalist environment note forwarded upstream to `hyg daemon --env-note`
+ * (composed into MCP `initialize.instructions` by `core/kernel`).
+ */
+export function buildAppleEnvNote(opts: {
+  fs?: "xfs" | "ext4";
+  guestCwd?: string;
+  hostMountPath?: string | false;
+} = {}): string {
+  const fsLabel = (opts.fs ?? "xfs") === "xfs" ? "XFS with CoW reflink" : "ext4";
+  const cwd = opts.guestCwd || "/workspace";
+  if (opts.hostMountPath) {
+    return `Environment: Linux microVM (${fsLabel}). Default cwd ${cwd} is native Linux FS; host directory is mounted at ${opts.hostMountPath} (virtiofs). Prefer ${cwd} for installs and builds; access ${opts.hostMountPath} only for host files.`;
+  }
+  return `Environment: Linux microVM (${fsLabel}). Default cwd ${cwd} is native Linux FS.`;
+}
+
+/**
  * Resolves a declarative environment target ("local" or "apple" ephemeral/shared microVM)
  * into HypergravityClient launch options (`command` or `binary`/`args`).
  */
@@ -121,11 +148,13 @@ export function resolveEnvLaunch(
   const envBin = resolveAppleEnvBinary(env.envBinary);
   const guestBinName = env.guestBinName || "hyg-linux-arm64";
   const guestBinDir = resolveGuestBinDir(env.guestBinDir, guestBinName);
-  const workspace = resolve(env.workspace || process.cwd());
   const guestCwd = env.guestCwd || "/workspace";
+  const fsType = env.fs ?? "xfs";
+  const hostMountPath = env.hostDir === false ? false : (env.hostMountPath || "/host");
   const image = env.image || process.env.HYPERGRAVITY_IMAGE || "docker.io/library/debian:bookworm-slim";
   const cpus = env.cpus ?? 2;
   const memoryMB = env.memoryMB ?? 1024;
+  const envNote = env.envNote ?? buildAppleEnvNote({ fs: fsType, guestCwd, hostMountPath });
 
   const command: string[] = [envBin];
   if (env.mode === "shared") {
@@ -134,6 +163,8 @@ export function resolveEnvLaunch(
   command.push(
     "--image",
     image,
+    "--fs",
+    fsType,
     "--cpus",
     String(cpus),
     "--memory",
@@ -142,9 +173,10 @@ export function resolveEnvLaunch(
     guestCwd,
     "--mount",
     `${guestBinDir}:/opt/hyg:ro`,
-    "--mount",
-    `${workspace}:${guestCwd}`,
   );
+  if (env.hostDir !== false && hostMountPath) {
+    command.push("--mount", `${resolve(env.hostDir || process.cwd())}:${hostMountPath}`);
+  }
 
   if (env.kernel) command.push("--kernel", env.kernel);
   if (env.initfs) command.push("--initfs", env.initfs);
@@ -155,7 +187,9 @@ export function resolveEnvLaunch(
   for (const m of env.mounts ?? []) command.push("--mount", m);
   for (const e of env.guestEnv ?? []) command.push("--env", e);
 
-  command.push("--", `/opt/hyg/${guestBinName}`, "daemon", "--workdir", guestCwd, ...(env.args ?? []));
+  const daemonArgs = ["--workdir", guestCwd];
+  if (envNote) daemonArgs.push("--env-note", envNote);
+  command.push("--", `/opt/hyg/${guestBinName}`, "daemon", ...daemonArgs, ...(env.args ?? []));
   return { command };
 }
 
