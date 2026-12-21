@@ -7,6 +7,7 @@ import { HypergravityClient } from "../dist/client.js";
 import { resolveEnvLaunch } from "../dist/env.js";
 
 const runAppleE2E = process.env.HYPERGRAVITY_TEST_APPLE_ENV === "1";
+const repoRoot = resolve(import.meta.dirname, "../../..");
 
 test(
   "Apple Containerization microVM runs hyg-linux-arm64 daemon with env isolation, imgcat, alarm, reverse host-call, and full cleanup",
@@ -77,5 +78,82 @@ test(
     const containersDir = join(homedir(), ".cache/hypergravity/apple-env/containers");
     const leftover = existsSync(containersDir) ? readdirSync(containersDir) : [];
     assert.equal(leftover.length, 0, `leaked microVM container dirs: ${leftover}`);
+  },
+);
+
+test(
+  "Pi TUI /hyg command hot-switches between local shell and Apple Debian microVM and updates footer status",
+  { skip: !runAppleE2E },
+  async () => {
+    const piPkg: any = await import("@earendil-works/pi-coding-agent");
+    const ws = mkdtempSync(join(tmpdir(), "hyg-tui-ws-"));
+    const agentDir = mkdtempSync(join(tmpdir(), "hyg-tui-agent-"));
+    const statuses: (string | undefined)[] = [];
+    const notices: string[] = [];
+
+    try {
+      const services = await piPkg.createAgentSessionServices({
+        cwd: ws,
+        agentDir,
+        resourceLoaderOptions: {
+          noExtensions: true,
+          noSkills: true,
+          noPromptTemplates: true,
+          noThemes: true,
+          additionalExtensionPaths: [resolve(repoRoot, "backends/pi/src/extension.ts")],
+        },
+        extensionFlagValues: new Map<string, boolean | string>([
+          ["hyg-bin", resolve(repoRoot, "dist/bin/hyg")],
+        ]),
+      });
+      const { session } = await piPkg.createAgentSessionFromServices({
+        services,
+        sessionManager: piPkg.SessionManager.inMemory(ws),
+      });
+
+      const uiCtx: any = {
+        cwd: ws,
+        ui: {
+          setStatus: (_k: string, text: string | undefined) => statuses.push(text),
+          notify: (msg: string) => notices.push(msg),
+          select: async (_title: string, opts: string[]) => opts[0],
+        },
+      };
+
+      try {
+        await session.bindExtensions({ uiContext: uiCtx.ui });
+        const runner = session.extensionRunner!;
+        const cmd = runner.getCommand("hyg");
+        assert.ok(cmd, "expected /hyg command to be registered in Pi TUI");
+
+        // 1. Starts in local mode (Darwin on macOS).
+        const runBash = async (command: string) => {
+          const tool = session.agent.state.tools.find((t: any) => t.name === "bash");
+          const out = await tool.execute("tc-switch", { command });
+          return out.content.map((b: any) => b.text ?? "").join("\n");
+        };
+        assert.match(await runBash("uname -s"), /Darwin/);
+
+        // 2. `/hyg offline` hot-switches into Apple Debian microVM (offline) and updates status bar.
+        await cmd.handler("offline", uiCtx);
+        assert.match(await runBash("uname -s"), /Linux/);
+        assert.match(statuses.at(-1) ?? "", /^hyg: apple \(debian:bookworm-slim .*offline\)$/);
+
+        // 3. Interactive `/hyg` menu (select option 0 = switch back to Local) destroys microVM & reclaims RAM.
+        await cmd.handler("", uiCtx);
+        assert.match(await runBash("uname -s"), /Darwin/);
+        assert.equal(statuses.at(-1), "hyg: local");
+      } finally {
+        await session.extensionRunner?.emit({ type: "session_shutdown", reason: "quit" });
+        session.dispose();
+      }
+
+      const containersDir = join(homedir(), ".cache/hypergravity/apple-env/containers");
+      const leftover = existsSync(containersDir) ? readdirSync(containersDir) : [];
+      assert.equal(leftover.length, 0, `leaked microVM dirs after TUI switch: ${leftover}`);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+      rmSync(agentDir, { recursive: true, force: true });
+    }
   },
 );

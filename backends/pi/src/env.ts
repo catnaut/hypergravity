@@ -50,7 +50,7 @@ export interface AppleEnvOptions {
 export type HypergravityEnvOptions = LocalEnvOptions | AppleEnvOptions;
 
 function defaultDistBinDir(): string {
-  // Works from both interfaces/pi/src and interfaces/pi/dist inside the monorepo.
+  // Works from both backends/pi/src and backends/pi/dist inside the monorepo.
   return resolve(import.meta.dirname, "../../../dist/bin");
 }
 

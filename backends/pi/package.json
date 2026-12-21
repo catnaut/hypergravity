@@ -6,7 +6,7 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/catnaut/hypergravity.git",
-    "directory": "interfaces/pi"
+    "directory": "backends/pi"
   },
   "homepage": "https://github.com/catnaut/hypergravity#readme",
   "bugs": {

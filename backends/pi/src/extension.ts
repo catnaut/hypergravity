@@ -1,0 +1,373 @@
+import {
+  HypergravityClient,
+  type ControlSignal,
+  type HypergravityClientOptions,
+  type ToolSpec,
+} from "./client.js";
+import { resolveEnvLaunch, type HypergravityEnvOptions } from "./env.js";
+import { runCachedCompaction } from "./pi-compaction.js";
+
+export interface HypergravityPiExtensionOptions extends HypergravityClientOptions {
+  readonly sandbox?: HypergravityEnvOptions;
+  readonly maxWakeups?: number;
+  readonly executionMode?: "sequential" | "parallel";
+  readonly cacheCompaction?: boolean;
+}
+
+interface RuntimeConfig {
+  env: "local" | "apple";
+  binary?: string;
+  args: string[];
+  image: string;
+  memoryMB: number;
+  cpus: number;
+  network: boolean;
+  executionMode: "sequential" | "parallel";
+  workspace: string;
+}
+
+interface ExtensionState {
+  client: HypergravityClient | null;
+  maxWakeups: number;
+  pendingWakes: Record<string, unknown>[];
+  wakeups: number;
+}
+
+const DEFAULT_APPLE_IMAGE = "docker.io/library/debian:bookworm-slim";
+
+function splitShellArgs(raw: string): string[] {
+  return [...raw.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3] ?? "");
+}
+
+function shortImageName(image: string): string {
+  return image.replace(/^docker\.io\/library\//, "");
+}
+
+function formatStatus(cfg: RuntimeConfig): string {
+  if (cfg.env === "local") return "hyg: local";
+  const net = cfg.network ? "net" : "offline";
+  return `hyg: apple (${shortImageName(cfg.image)} · ${cfg.memoryMB}M · ${cfg.cpus}c · ${net})`;
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number, min: number): number {
+  if (!raw || !raw.trim()) return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= min ? n : fallback;
+}
+
+function wireExtension(pi: any, state: ExtensionState, enableCompaction: boolean) {
+  const consumeSignals = (signals?: readonly ControlSignal[]) => {
+    if (!signals) return;
+    for (const sig of signals) {
+      if (sig.type === "wake" && sig.data) state.pendingWakes.push(sig.data);
+      else if (sig.type === "clear_wake") state.pendingWakes.length = 0;
+    }
+  };
+
+  const closeClient = async (ctx?: any) => {
+    state.pendingWakes.length = 0;
+    state.wakeups = 0;
+    const prev = state.client;
+    state.client = null;
+    ctx?.ui?.setStatus?.("hyg", undefined);
+    if (prev) await prev.close();
+  };
+
+  const registerPrimaryTool = (primaryTool: ToolSpec, executionMode: "sequential" | "parallel") => {
+    const desc = primaryTool.description || "Execute bash command";
+    pi.registerTool({
+      name: primaryTool.name,
+      label: primaryTool.name,
+      description: desc,
+      promptSnippet: desc.split("\n")[0]?.slice(0, 140) || primaryTool.name,
+      parameters: primaryTool.inputSchema,
+      executionMode,
+      execute: async (_toolCallId: string, params: Record<string, unknown>, signal?: AbortSignal) => {
+        if (!state.client) throw new Error("hypergravity runtime is not connected");
+        const res = await state.client.callTool(primaryTool.name, params ?? {}, signal);
+        consumeSignals(res.signals);
+        return {
+          content: res.content.map((b) => (b.type === "image" ? b : { type: "text", text: b.text ?? "" })),
+          details: {},
+          ...(res.isError ? { isError: true } : {}),
+        };
+      },
+    });
+  };
+
+  pi.on("agent_settled", () => {
+    state.pendingWakes.length = 0;
+    state.wakeups = 0;
+  });
+
+  pi.on("agent_before_settle", async (ev: any, ctx: any) => {
+    if (
+      !state.client ||
+      (ev?.outcome && ev.outcome !== "completed") ||
+      state.pendingWakes.length === 0 ||
+      state.wakeups >= state.maxWakeups
+    ) {
+      return undefined;
+    }
+    const wake = state.pendingWakes.shift()!;
+    const res = await state.client.wait(wake, ctx?.signal);
+    state.wakeups++;
+    const note = typeof wake.note === "string" && wake.note ? ` (${wake.note})` : "";
+    const prompt = `[hypergravity wakeup: ${res.reason}, waited=${res.waited_s.toFixed(1)}s${note}]`;
+    return {
+      entries: [
+        ...(ev.entries ?? []),
+        { type: "custom_message", customType: "hypergravity-wakeup", content: prompt, display: true },
+      ],
+      continue: true,
+    };
+  });
+
+  pi.on("session_shutdown", async (_ev: any, ctx: any) => {
+    await closeClient(ctx);
+  });
+
+  if (enableCompaction) {
+    pi.on("session_before_compact", async (ev: any, ctx: any) => runCachedCompaction(ev, ctx));
+  }
+
+  return { closeClient, registerPrimaryTool };
+}
+
+/**
+ * Programmatic factory for Hypergravity's Pi extension (used by tests and custom hosts).
+ */
+export async function createHypergravityPiExtension(opts: HypergravityPiExtensionOptions = {}) {
+  const clientOpts: HypergravityClientOptions = opts.sandbox
+    ? { ...opts, ...resolveEnvLaunch(opts.sandbox) }
+    : opts;
+  const client = new HypergravityClient(clientOpts);
+  let primaryTool: ToolSpec | undefined;
+  try {
+    await client.initialize();
+    primaryTool = (await client.listTools())[0];
+    if (!primaryTool) {
+      throw new Error("hypergravity daemon returned no tools from tools/list");
+    }
+  } catch (err) {
+    await client.close();
+    throw err;
+  }
+
+  const executionMode = opts.executionMode ?? "sequential";
+  const enableCompaction = opts.cacheCompaction !== false;
+  const state: ExtensionState = { client, maxWakeups: opts.maxWakeups ?? 32, pendingWakes: [], wakeups: 0 };
+
+  const factory = (pi: any) => {
+    const { registerPrimaryTool } = wireExtension(pi, state, enableCompaction);
+    registerPrimaryTool(primaryTool!, executionMode);
+    pi.on("session_start", () => {
+      pi.setActiveTools([primaryTool!.name]);
+    });
+  };
+
+  return {
+    extension: { name: "hypergravity", hidden: false, factory },
+    factory,
+    client,
+    tool: primaryTool,
+  };
+}
+
+/**
+ * Standard Pi 1.10.0+ extension entrypoint (`pi install` / `pi -e`).
+ * Includes the interactive `/hyg` TUI command and status bar for switching between
+ * local execution and Apple Containerization Debian microVMs on the fly.
+ */
+export default function hypergravityPiExtension(pi: any): void {
+  pi.registerFlag("hyg-env", { description: "Execution env: local | apple (default: HYPERGRAVITY_ENV or 'local')", type: "string" });
+  pi.registerFlag("hyg-bin", { description: "Path to local hyg binary (default: HYPERGRAVITY_BIN or 'hyg')", type: "string" });
+  pi.registerFlag("hyg-args", { description: "Extra flags passed to `hyg daemon` (use --hyg-args='...')", type: "string" });
+  pi.registerFlag("hyg-image", { description: "OCI image for Apple sandbox (default: debian:bookworm-slim)", type: "string" });
+  pi.registerFlag("hyg-max-wakeups", { description: "Maximum alarm wakeups per turn (default: 32)", type: "string" });
+  pi.registerFlag("hyg-parallel", { description: "Enable parallel bash execution mode", type: "boolean", default: false });
+
+  const state: ExtensionState = { client: null, maxWakeups: 32, pendingWakes: [], wakeups: 0 };
+  const { closeClient, registerPrimaryTool } = wireExtension(pi, state, true);
+
+  let cfg: RuntimeConfig = {
+    env: "local",
+    args: [],
+    image: DEFAULT_APPLE_IMAGE,
+    memoryMB: 1024,
+    cpus: 2,
+    network: true,
+    executionMode: "sequential",
+    workspace: process.cwd(),
+  };
+
+  const connect = async (ctx?: any) => {
+    await closeClient(ctx);
+
+    const clientOpts: HypergravityClientOptions =
+      cfg.env === "apple"
+        ? resolveEnvLaunch({
+            type: "apple",
+            workspace: cfg.workspace,
+            image: cfg.image,
+            memoryMB: cfg.memoryMB,
+            cpus: cfg.cpus,
+            network: cfg.network,
+            args: cfg.args,
+          })
+        : { binary: cfg.binary, args: cfg.args };
+
+    const nextClient = new HypergravityClient(clientOpts);
+    try {
+      await nextClient.initialize();
+      const primaryTool = (await nextClient.listTools())[0];
+      if (!primaryTool) {
+        throw new Error("hypergravity daemon returned no tools from tools/list");
+      }
+      state.client = nextClient;
+      registerPrimaryTool(primaryTool, cfg.executionMode);
+      pi.setActiveTools([primaryTool.name]);
+      ctx?.ui?.setStatus?.("hyg", formatStatus(cfg));
+    } catch (err) {
+      await nextClient.close();
+      throw err;
+    }
+  };
+
+  const applyUpdate = async (ctx: any, patch: Partial<RuntimeConfig>) => {
+    const prev = { ...cfg };
+    cfg = { ...cfg, ...patch };
+    try {
+      await connect(ctx);
+      ctx?.ui?.notify?.(`Hypergravity ready — ${formatStatus(cfg)}`, "info");
+    } catch (err) {
+      cfg = prev;
+      try {
+        await connect(ctx);
+      } catch {
+        // Keep error surfacing on the requested switch.
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      ctx?.ui?.notify?.(`Hypergravity switch failed: ${msg}`, "error");
+    }
+  };
+
+  pi.on("session_start", async (_ev: any, ctx: any) => {
+    const rawEnv = ((pi.getFlag("hyg-env") as string | undefined) || process.env.HYPERGRAVITY_ENV || "local").trim();
+    if (rawEnv !== "local" && rawEnv !== "apple") {
+      throw new Error(`unsupported --hyg-env value: ${rawEnv} (expected "local" or "apple")`);
+    }
+    const rawWake = pi.getFlag("hyg-max-wakeups") as string | undefined;
+    if (rawWake !== undefined && rawWake.trim() !== "") {
+      const parsed = Number(rawWake);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new Error(`invalid --hyg-max-wakeups value: ${rawWake}`);
+      }
+      state.maxWakeups = parsed;
+    } else {
+      state.maxWakeups = 32;
+    }
+
+    const flagArgs = pi.getFlag("hyg-args") as string | undefined;
+    cfg = {
+      env: rawEnv,
+      binary: (pi.getFlag("hyg-bin") as string | undefined) || process.env.HYPERGRAVITY_BIN,
+      args: splitShellArgs(flagArgs !== undefined ? flagArgs : (process.env.HYPERGRAVITY_ARGS ?? "")),
+      image:
+        (pi.getFlag("hyg-image") as string | undefined) || process.env.HYPERGRAVITY_IMAGE || DEFAULT_APPLE_IMAGE,
+      memoryMB: parsePositiveInt(process.env.HYPERGRAVITY_MEMORY, 1024, 128),
+      cpus: parsePositiveInt(process.env.HYPERGRAVITY_CPUS, 2, 1),
+      network: process.env.HYPERGRAVITY_NO_NET !== "1",
+      executionMode: pi.getFlag("hyg-parallel") === true ? "parallel" : "sequential",
+      workspace: typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd(),
+    };
+
+    await connect(ctx);
+  });
+
+  if (typeof pi.registerCommand === "function") {
+    pi.registerCommand("hyg", {
+      description: "Configure Hypergravity runtime (local / Apple Debian microVM, memory, CPU, network, restart)",
+      getArgumentCompletions: (prefix: string) =>
+        ["local", "apple", "offline", "restart", "status"]
+          .filter((s) => s.startsWith(prefix))
+          .map((value) => ({ value, label: value })),
+      handler: async (rawArgs: string, ctx: any) => {
+        const sub = rawArgs.trim();
+        if (sub === "status") {
+          ctx?.ui?.notify?.(formatStatus(cfg), "info");
+          return;
+        }
+        if (sub === "local") {
+          await applyUpdate(ctx, { env: "local" });
+          return;
+        }
+        if (sub === "apple") {
+          await applyUpdate(ctx, { env: "apple", network: true });
+          return;
+        }
+        if (sub === "offline") {
+          await applyUpdate(ctx, { env: "apple", network: false });
+          return;
+        }
+        if (sub === "restart") {
+          await applyUpdate(ctx, {});
+          return;
+        }
+        if (!ctx?.ui?.select) {
+          ctx?.ui?.notify?.(`Usage: /hyg [local | apple | offline | restart | status] (${formatStatus(cfg)})`, "info");
+          return;
+        }
+
+        const items: { label: string; run: () => Promise<void> }[] = [
+          cfg.env === "apple"
+            ? { label: "Switch to Local shell (destroy microVM & reclaim RAM)", run: () => applyUpdate(ctx, { env: "local" }) }
+            : { label: `Switch to Apple microVM (${shortImageName(cfg.image)} · ${cfg.memoryMB}M · ${cfg.cpus}c)`, run: () => applyUpdate(ctx, { env: "apple" }) },
+        ];
+
+        if (cfg.env === "apple") {
+          items.push(
+            {
+              label: `Network: ${cfg.network ? "Online -> switch to Offline (--no-net)" : "Offline -> switch to Online (vmnet)"}`,
+              run: () => applyUpdate(ctx, { network: !cfg.network }),
+            },
+            {
+              label: `Memory: ${cfg.memoryMB} MiB (change...)`,
+              run: async () => {
+                const choice = await ctx.ui.select("Apple microVM Memory", ["512 MiB", "1024 MiB", "2048 MiB", "4096 MiB"]);
+                if (!choice) return;
+                const mb = Number(choice.split(" ")[0]);
+                if (Number.isInteger(mb) && mb >= 128) await applyUpdate(ctx, { memoryMB: mb });
+              },
+            },
+            {
+              label: `vCPUs: ${cfg.cpus} (change...)`,
+              run: async () => {
+                const choice = await ctx.ui.select("Apple microVM vCPUs", ["1", "2", "4", "8"]);
+                if (!choice) return;
+                const n = Number(choice);
+                if (Number.isInteger(n) && n >= 1) await applyUpdate(ctx, { cpus: n });
+              },
+            },
+            {
+              label: `Image: ${shortImageName(cfg.image)} (change...)`,
+              run: async () => {
+                const next = await ctx.ui.input("OCI Image (must include bash)", cfg.image);
+                if (next && next.trim()) await applyUpdate(ctx, { image: next.trim() });
+              },
+            },
+          );
+        }
+
+        items.push({
+          label: cfg.env === "apple" ? "Restart Apple microVM (reclaim RAM & reset rootfs)" : "Restart local daemon",
+          run: () => applyUpdate(ctx, {}),
+        });
+
+        const picked = await ctx.ui.select(`Hypergravity (${formatStatus(cfg)})`, items.map((i) => i.label));
+        const selected = items.find((i) => i.label === picked);
+        if (selected) await selected.run();
+      },
+    });
+  }
+}

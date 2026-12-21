@@ -1,6 +1,6 @@
 dist/
-interfaces/pi/dist/
-interfaces/pi/node_modules/
+backends/pi/dist/
+backends/pi/node_modules/
 env/apple/.build/
 env/apple/.swiftpm/
 **/__pycache__/

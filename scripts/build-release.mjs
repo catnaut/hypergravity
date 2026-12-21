@@ -15,7 +15,7 @@ function sha256(path) {
 
 function collectGoSources(dir, acc = []) {
   for (const ent of readdirSync(dir, { withFileTypes: true })) {
-    if (ent.name === ".git" || ent.name === "dist" || ent.name === "node_modules" || ent.name === "interfaces" || ent.name === "env") continue;
+    if (ent.name === ".git" || ent.name === "dist" || ent.name === "node_modules" || ent.name === "backends" || ent.name === "env") continue;
     const full = join(dir, ent.name);
     if (ent.isDirectory()) collectGoSources(full, acc);
     else if (ent.name === "go.mod" || (ent.name.endsWith(".go") && !ent.name.endsWith("_test.go"))) {
