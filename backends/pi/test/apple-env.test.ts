@@ -4,7 +4,8 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { HypergravityClient } from "../dist/client.js";
-import { resolveEnvLaunch } from "../dist/env.js";
+import { loadUserConfig, saveUserConfig } from "../dist/config.js";
+import { listAppleSharedSandboxes, resolveEnvLaunch, stopAppleSharedSandbox } from "../dist/env.js";
 
 const runAppleE2E = process.env.HYPERGRAVITY_TEST_APPLE_ENV === "1";
 const repoRoot = resolve(import.meta.dirname, "../../..");
@@ -129,18 +130,21 @@ test(
         const cmd = runner.getCommand("sandbox");
         assert.ok(cmd, "expected /sandbox command to be registered in Pi TUI");
 
-        // 1. Starts in local mode (Darwin on macOS).
+        // 1. Starts in local mode (lazy idle -> Darwin on first bash call).
+        assert.equal(statuses.at(-1), "sandbox: local · idle");
         const runBash = async (command: string) => {
           const tool = session.agent.state.tools.find((t: any) => t.name === "bash");
           const out = await tool.execute("tc-switch", { command });
           return out.content.map((b: any) => b.text ?? "").join("\n");
         };
         assert.match(await runBash("uname -s"), /Darwin/);
+        assert.equal(statuses.at(-1), "sandbox: local");
 
-        // 2. `/sandbox offline` hot-switches into Apple Debian microVM (offline) and updates status bar.
+        // 2. `/sandbox offline` configures Apple Debian microVM lazily (idle until first bash call!).
         await cmd.handler("offline", uiCtx);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline\)$/);
         assert.match(await runBash("uname -s"), /Linux/);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \(debian:bookworm-slim .*offline\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim .*offline\)$/);
 
         // 2b. System prompt is programmatically composed solely from active daemon plugins (no AGENTS.md, no <cwd>, no Pi docs).
         const spRes = await runner.emitBeforeAgentStart(
@@ -160,14 +164,19 @@ test(
         assert.doesNotMatch(forcedPrompt, new RegExp(ws.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
         assert.doesNotMatch(forcedPrompt, /Pi documentation/);
 
-        // 2c. Session persistence survives full `/reload` (re-binds Apple Debian offline microVM instead of falling back to local!).
+        // 2c. Session persistence survives full `/reload` (re-binds Apple Debian offline microVM lazily!).
         await session.extensionRunner?.emit({ type: "session_shutdown", reason: "reload" });
         await session.extensionRunner?.emit({ type: "session_start", reason: "reload" });
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline\)$/);
         assert.match(await runBash("uname -s"), /Linux/);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \(debian:bookworm-slim .*offline\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim .*offline\)$/);
 
-        // 3. Interactive `/sandbox` menu (select option 0 = switch back to Local) destroys microVM & reclaims RAM.
-        await cmd.handler("", uiCtx);
+        // 2d. `/sandbox stop` destroys microVM immediately -> back to idle (RAM reclaimed).
+        await cmd.handler("stop", uiCtx);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline\)$/);
+
+        // 3. `/sandbox local` switches back to local shell.
+        await cmd.handler("local", uiCtx);
         assert.match(await runBash("uname -s"), /Darwin/);
         assert.equal(statuses.at(-1), "sandbox: local");
       } finally {
@@ -183,3 +192,94 @@ test(
     }
   },
 );
+
+test(
+  "Shared Apple Debian microVM lets two independent sessions share state and reclaims 100% RAM on stop",
+  { skip: !runAppleE2E },
+  async () => {
+    const containersDir = join(homedir(), ".cache/hypergravity/apple-env/containers");
+    const beforeContainers = new Set(existsSync(containersDir) ? readdirSync(containersDir) : []);
+    const ws = mkdtempSync(join(tmpdir(), "hyg-shared-ws-"));
+    const name = `t-${Date.now().toString(36)}`;
+
+    const launchA = resolveEnvLaunch({
+      type: "apple",
+      mode: "shared",
+      sharedName: name,
+      workspace: ws,
+      image: process.env.HYPERGRAVITY_IMAGE || "docker.io/library/debian:bookworm-slim",
+      cpus: 2,
+      memoryMB: 512,
+      network: false,
+    });
+    const launchB = resolveEnvLaunch({
+      type: "apple",
+      mode: "shared",
+      sharedName: name,
+      workspace: ws,
+      image: process.env.HYPERGRAVITY_IMAGE || "docker.io/library/debian:bookworm-slim",
+      cpus: 2,
+      memoryMB: 512,
+      network: false,
+    });
+
+    const clientA = new HypergravityClient(launchA);
+    const clientB = new HypergravityClient(launchB);
+
+    try {
+      // Session A lazily starts the named shared microVM and writes into guest Linux ext4 (/tmp).
+      await clientA.initialize();
+      const rA = await clientA.callTool("bash", { command: "echo shared-from-A > /tmp/shared.txt && hostname" });
+      assert.ok(!rA.isError, JSON.stringify(rA));
+
+      // `ls` reports the running shared sandbox.
+      const listed = await listAppleSharedSandboxes();
+      assert.ok(listed.some((s) => s.name === name), `expected ${name} in ${JSON.stringify(listed)}`);
+
+      // Session B (e.g. another model) attaches to the SAME running microVM and sees Session A's /tmp file!
+      await clientB.initialize();
+      const rB = await clientB.callTool("bash", { command: "cat /tmp/shared.txt" });
+      assert.ok(!rB.isError, JSON.stringify(rB));
+      assert.match(rB.content.map((b) => b.text ?? "").join("\n"), /shared-from-A/);
+
+      // Closing Session A keeps the shared microVM alive for Session B.
+      await clientA.close();
+      const rB2 = await clientB.callTool("bash", { command: "echo still-alive" });
+      assert.ok(!rB2.isError);
+      assert.match(rB2.content.map((b) => b.text ?? "").join("\n"), /still-alive/);
+    } finally {
+      await clientA.close();
+      await clientB.close();
+      try {
+        await stopAppleSharedSandbox(name);
+      } catch {
+        // Ignore if never started.
+      }
+      rmSync(ws, { recursive: true, force: true });
+    }
+
+    const listedAfter = await listAppleSharedSandboxes();
+    assert.ok(!listedAfter.some((s) => s.name === name), "shared sandbox still listed after stop");
+    const leaked = (existsSync(containersDir) ? readdirSync(containersDir) : []).filter((d) => !beforeContainers.has(d));
+    assert.deepEqual(leaked, [], `leaked shared microVM dirs after stop: ${leaked}`);
+  },
+);
+
+test("user default config round-trips cleanly", () => {
+  const dir = mkdtempSync(join(tmpdir(), "hyg-cfg-"));
+  const p = join(dir, "config.json");
+  try {
+    assert.deepEqual(loadUserConfig(p), {});
+    saveUserConfig({ env: "apple", mode: "shared", sharedName: "dev", memoryMB: 2048, cpus: 4, network: false }, p);
+    assert.deepEqual(loadUserConfig(p), {
+      env: "apple",
+      mode: "shared",
+      sharedName: "dev",
+      memoryMB: 2048,
+      cpus: 4,
+      network: false,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

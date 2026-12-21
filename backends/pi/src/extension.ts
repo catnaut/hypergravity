@@ -4,7 +4,20 @@ import {
   type HypergravityClientOptions,
   type ToolSpec,
 } from "./client.js";
-import { resolveEnvLaunch, type HypergravityEnvOptions } from "./env.js";
+import {
+  defaultUserConfigPath,
+  loadUserConfig,
+  saveUserConfig,
+  type SandboxEnvKind,
+  type SandboxSharingMode,
+} from "./config.js";
+import {
+  listAppleSharedSandboxes,
+  resolveEnvLaunch,
+  resolveLocalBinary,
+  stopAppleSharedSandbox,
+  type HypergravityEnvOptions,
+} from "./env.js";
 import { runCachedCompaction } from "./pi-compaction.js";
 
 export interface HypergravityPiExtensionOptions extends HypergravityClientOptions {
@@ -15,7 +28,9 @@ export interface HypergravityPiExtensionOptions extends HypergravityClientOption
 }
 
 interface RuntimeConfig {
-  env: "local" | "apple";
+  env: SandboxEnvKind;
+  mode: SandboxSharingMode;
+  sharedName: string;
   binary?: string;
   args: string[];
   image: string;
@@ -27,7 +42,9 @@ interface RuntimeConfig {
 }
 
 interface PersistedSandboxConfig {
-  env: "local" | "apple";
+  env: SandboxEnvKind;
+  mode?: SandboxSharingMode;
+  sharedName?: string;
   image?: string;
   memoryMB?: number;
   cpus?: number;
@@ -36,6 +53,7 @@ interface PersistedSandboxConfig {
 
 interface ExtensionState {
   client: HypergravityClient | null;
+  connecting: Promise<HypergravityClient> | null;
   systemPrompt: string;
   maxWakeups: number;
   pendingWakes: Record<string, unknown>[];
@@ -45,6 +63,16 @@ interface ExtensionState {
 const DEFAULT_APPLE_IMAGE = "docker.io/library/debian:bookworm-slim";
 const SANDBOX_ENTRY_TYPE = "hypergravity-sandbox";
 
+const FALLBACK_BASH_SPEC: ToolSpec = {
+  name: "bash",
+  description: "Run a bash command.",
+  inputSchema: {
+    type: "object",
+    properties: { command: { type: "string", description: "Shell command to execute" } },
+    required: ["command"],
+  },
+};
+
 function splitShellArgs(raw: string): string[] {
   return [...raw.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3] ?? "");
 }
@@ -53,10 +81,11 @@ function shortImageName(image: string): string {
   return image.replace(/^docker\.io\/library\//, "");
 }
 
-function formatStatus(cfg: RuntimeConfig): string {
-  if (cfg.env === "local") return "sandbox: local";
+function formatStatus(cfg: RuntimeConfig, lifecycle: "idle" | "starting" | "running"): string {
+  if (cfg.env === "local") return lifecycle === "idle" ? "sandbox: local · idle" : "sandbox: local";
   const net = cfg.network ? "net" : "offline";
-  return `sandbox: apple (${shortImageName(cfg.image)} · ${cfg.memoryMB}M · ${cfg.cpus}c · ${net})`;
+  const tag = cfg.mode === "shared" ? `shared:${cfg.sharedName}` : "new";
+  return `sandbox: apple [${tag}] · ${lifecycle} (${shortImageName(cfg.image)} · ${cfg.memoryMB}M · ${cfg.cpus}c · ${net})`;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number, min: number): number {
@@ -84,6 +113,8 @@ function saveSessionSandbox(pi: any, cfg: RuntimeConfig): void {
   if (typeof pi.appendEntry !== "function") return;
   const data: PersistedSandboxConfig = {
     env: cfg.env,
+    mode: cfg.mode,
+    sharedName: cfg.sharedName,
     image: cfg.image,
     memoryMB: cfg.memoryMB,
     cpus: cfg.cpus,
@@ -92,7 +123,35 @@ function saveSessionSandbox(pi: any, cfg: RuntimeConfig): void {
   pi.appendEntry(SANDBOX_ENTRY_TYPE, data);
 }
 
-function wireExtension(pi: any, state: ExtensionState, enableCompaction: boolean) {
+/**
+ * Probes the local Go runtime (~8ms, zero microVM booted) to fetch the exact upstream
+ * ToolSpec and MCP `initialize.instructions` for the active plugin flags (`--sandbox-args`).
+ */
+async function probeUpstreamSpec(
+  binary: string | undefined,
+  args: readonly string[],
+): Promise<{ tool: ToolSpec; instructions: string } | null> {
+  const localBin = resolveLocalBinary(binary);
+  if (!localBin) return null;
+  const probeClient = new HypergravityClient({ binary: localBin, args });
+  try {
+    await probeClient.initialize();
+    const tool = (await probeClient.listTools())[0];
+    if (!tool) return null;
+    return { tool, instructions: probeClient.instructions ?? "" };
+  } catch {
+    return null;
+  } finally {
+    await probeClient.close();
+  }
+}
+
+function wireExtension(
+  pi: any,
+  state: ExtensionState,
+  enableCompaction: boolean,
+  ensureClient: () => Promise<HypergravityClient>,
+) {
   const consumeSignals = (signals?: readonly ControlSignal[]) => {
     if (!signals) return;
     for (const sig of signals) {
@@ -104,10 +163,20 @@ function wireExtension(pi: any, state: ExtensionState, enableCompaction: boolean
   const closeClient = async (ctx?: any) => {
     state.pendingWakes.length = 0;
     state.wakeups = 0;
+    const inflight = state.connecting;
+    state.connecting = null;
     const prev = state.client;
     state.client = null;
     ctx?.ui?.setStatus?.("sandbox", undefined);
     if (prev) await prev.close();
+    if (inflight) {
+      try {
+        const c = await inflight;
+        if (c !== prev) await c.close();
+      } catch {
+        // Ignore startup error of abandoned connection.
+      }
+    }
   };
 
   const bindTool = (primaryTool: ToolSpec, executionMode: "sequential" | "parallel") => {
@@ -118,8 +187,8 @@ function wireExtension(pi: any, state: ExtensionState, enableCompaction: boolean
       parameters: primaryTool.inputSchema,
       executionMode,
       execute: async (_toolCallId: string, params: Record<string, unknown>, signal?: AbortSignal) => {
-        if (!state.client) throw new Error("hypergravity runtime is not connected");
-        const res = await state.client.callTool(primaryTool.name, params ?? {}, signal);
+        const client = await ensureClient();
+        const res = await client.callTool(primaryTool.name, params ?? {}, signal);
         consumeSignals(res.signals);
         return {
           content: res.content.map((b) => (b.type === "image" ? b : { type: "text", text: b.text ?? "" })),
@@ -199,6 +268,7 @@ export async function createHypergravityPiExtension(opts: HypergravityPiExtensio
   const enableCompaction = opts.cacheCompaction !== false;
   const state: ExtensionState = {
     client,
+    connecting: null,
     systemPrompt: client.instructions ?? "",
     maxWakeups: opts.maxWakeups ?? 32,
     pendingWakes: [],
@@ -206,7 +276,10 @@ export async function createHypergravityPiExtension(opts: HypergravityPiExtensio
   };
 
   const factory = (pi: any) => {
-    const { bindTool } = wireExtension(pi, state, enableCompaction);
+    const { bindTool } = wireExtension(pi, state, enableCompaction, async () => {
+      if (!state.client) throw new Error("hypergravity runtime is not connected");
+      return state.client;
+    });
     bindTool(primaryTool!, executionMode);
     pi.on("session_start", () => {
       pi.setActiveTools([primaryTool!.name]);
@@ -223,12 +296,13 @@ export async function createHypergravityPiExtension(opts: HypergravityPiExtensio
 
 /**
  * Standard Pi 1.10.0+ extension entrypoint (`pi install` / `pi -e`).
- * Binds sandbox configuration to the Pi session (surviving `/reload`, `/resume`, `/fork`),
- * programmatically composes the system prompt from active runtime plugins, and provides
- * the interactive `/sandbox` TUI command and footer status bar.
+ * - Lazy sandbox creation: 0 microVMs booted until `bash` is actually called.
+ * - Persistent user defaults (`~/.config/hypergravity/config.json`) + session binding across `/reload` & `/resume`.
+ * - Ephemeral per-session or shared named Apple Debian microVMs via interactive `/sandbox` TUI command.
  */
 export default function hypergravityPiExtension(pi: any): void {
-  pi.registerFlag("sandbox", { description: "Execution environment: local | apple (default: HYPERGRAVITY_ENV or 'local')", type: "string" });
+  pi.registerFlag("sandbox", { description: "Execution environment: local | apple (default: config or 'local')", type: "string" });
+  pi.registerFlag("sandbox-share", { description: "Attach/share a named Apple sandbox (e.g. --sandbox-share dev)", type: "string" });
   pi.registerFlag("sandbox-image", { description: "OCI image for Apple sandbox (default: debian:bookworm-slim)", type: "string" });
   pi.registerFlag("sandbox-bin", { description: "Path to local runtime binary (default: HYPERGRAVITY_BIN or dist/bin/hyg)", type: "string" });
   pi.registerFlag("sandbox-args", { description: "Extra flags passed to the runtime daemon (use --sandbox-args='...')", type: "string" });
@@ -237,6 +311,8 @@ export default function hypergravityPiExtension(pi: any): void {
 
   let cfg: RuntimeConfig = {
     env: "local",
+    mode: "ephemeral",
+    sharedName: "default",
     args: [],
     image: DEFAULT_APPLE_IMAGE,
     memoryMB: 1024,
@@ -245,65 +321,94 @@ export default function hypergravityPiExtension(pi: any): void {
     executionMode: "sequential",
     workspace: process.cwd(),
   };
+  let lastCtx: any = null;
+  let primaryToolSpec: ToolSpec = FALLBACK_BASH_SPEC;
 
-  const state: ExtensionState = { client: null, systemPrompt: "", maxWakeups: 32, pendingWakes: [], wakeups: 0 };
-  const { closeClient, bindTool } = wireExtension(pi, state, true);
-
-  const connect = async (ctx?: any) => {
-    await closeClient(ctx);
-
-    const clientOpts: HypergravityClientOptions =
-      cfg.env === "apple"
-        ? resolveEnvLaunch({
-            type: "apple",
-            workspace: cfg.workspace,
-            image: cfg.image,
-            memoryMB: cfg.memoryMB,
-            cpus: cfg.cpus,
-            network: cfg.network,
-            args: cfg.args,
-          })
-        : resolveEnvLaunch({ type: "local", binary: cfg.binary, args: cfg.args });
-
-    const nextClient = new HypergravityClient(clientOpts);
-    try {
-      await nextClient.initialize();
-      const primaryTool = (await nextClient.listTools())[0];
-      if (!primaryTool) {
-        throw new Error("hypergravity daemon returned no tools from tools/list");
-      }
-      state.client = nextClient;
-      state.systemPrompt = nextClient.instructions ?? "";
-      bindTool(primaryTool, cfg.executionMode);
-      pi.setActiveTools([primaryTool.name]);
-      ctx?.ui?.setStatus?.("sandbox", formatStatus(cfg));
-    } catch (err) {
-      await nextClient.close();
-      throw err;
-    }
+  const state: ExtensionState = {
+    client: null,
+    connecting: null,
+    systemPrompt: "",
+    maxWakeups: 32,
+    pendingWakes: [],
+    wakeups: 0,
   };
 
-  const applyUpdate = async (ctx: any, patch: Partial<RuntimeConfig>) => {
-    const prev = { ...cfg };
-    cfg = { ...cfg, ...patch };
-    try {
-      await connect(ctx);
-      saveSessionSandbox(pi, cfg);
-      ctx?.ui?.notify?.(`Sandbox ready — ${formatStatus(cfg)}`, "info");
-    } catch (err) {
-      cfg = prev;
+  const setStatus = (lifecycle: "idle" | "starting" | "running", ctx?: any) => {
+    (ctx ?? lastCtx)?.ui?.setStatus?.("sandbox", formatStatus(cfg, lifecycle));
+  };
+
+  const buildClientOptions = (): HypergravityClientOptions =>
+    cfg.env === "apple"
+      ? resolveEnvLaunch({
+          type: "apple",
+          mode: cfg.mode,
+          sharedName: cfg.sharedName,
+          workspace: cfg.workspace,
+          image: cfg.image,
+          memoryMB: cfg.memoryMB,
+          cpus: cfg.cpus,
+          network: cfg.network,
+          args: cfg.args,
+        })
+      : resolveEnvLaunch({ type: "local", binary: cfg.binary, args: cfg.args });
+
+  const ensureClient = async (): Promise<HypergravityClient> => {
+    if (state.client) return state.client;
+    if (state.connecting) return state.connecting;
+
+    let p!: Promise<HypergravityClient>;
+    p = (async () => {
+      setStatus("starting");
+      const nextClient = new HypergravityClient(buildClientOptions());
       try {
-        await connect(ctx);
-      } catch {
-        // Surface the requested switch error below.
+        await nextClient.initialize();
+        const liveTool = (await nextClient.listTools())[0];
+        if (!liveTool) {
+          throw new Error("hypergravity daemon returned no tools from tools/list");
+        }
+        if (state.connecting !== p) {
+          await nextClient.close();
+          throw new Error("sandbox connection cancelled");
+        }
+        primaryToolSpec = liveTool;
+        if (nextClient.instructions) state.systemPrompt = nextClient.instructions;
+        state.client = nextClient;
+        setStatus("running");
+        return nextClient;
+      } catch (err) {
+        await nextClient.close();
+        if (state.connecting === p) setStatus("idle");
+        throw err;
+      } finally {
+        if (state.connecting === p) state.connecting = null;
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      ctx?.ui?.notify?.(`Sandbox switch failed: ${msg}`, "error");
+    })();
+
+    state.connecting = p;
+    return p;
+  };
+
+  const { closeClient, bindTool } = wireExtension(pi, state, true, ensureClient);
+
+  const applyConfig = async (ctx: any, patch: Partial<RuntimeConfig>, opts: { eager?: boolean } = {}) => {
+    lastCtx = ctx ?? lastCtx;
+    await closeClient(ctx);
+    cfg = { ...cfg, ...patch };
+    saveSessionSandbox(pi, cfg);
+    setStatus("idle", ctx);
+    if (opts.eager) {
+      await ensureClient();
     }
+    ctx?.ui?.notify?.(`Sandbox configured — ${formatStatus(cfg, state.client ? "running" : "idle")}`, "info");
   };
 
   pi.on("session_start", async (ev: any, ctx: any) => {
+    lastCtx = ctx;
+    await closeClient(ctx);
+
+    const userDefaults = loadUserConfig();
     const flagEnv = pi.getFlag("sandbox") as string | undefined;
+    const flagShare = pi.getFlag("sandbox-share") as string | undefined;
     const rawWake = pi.getFlag("sandbox-max-wakeups") as string | undefined;
     if (rawWake !== undefined && rawWake.trim() !== "") {
       const parsed = Number(rawWake);
@@ -317,37 +422,68 @@ export default function hypergravityPiExtension(pi: any): void {
 
     const reason = ev?.reason as string | undefined;
     const saved = reason === "new" ? null : loadSessionSandbox(ctx);
-    const preferSaved = Boolean(saved) && (reason === "reload" || reason === "resume" || reason === "fork" || !flagEnv);
+    const hasCliEnv = Boolean(flagEnv || flagShare);
+    const preferSaved = Boolean(saved) && (reason === "reload" || reason === "resume" || reason === "fork" || !hasCliEnv);
+
     const chosenEnv = (
-      preferSaved ? saved!.env : (flagEnv || process.env.HYPERGRAVITY_ENV || "local")
+      preferSaved
+        ? saved!.env
+        : (flagEnv || (flagShare ? "apple" : undefined) || process.env.HYPERGRAVITY_ENV || userDefaults.env || "local")
     ).trim();
     if (chosenEnv !== "local" && chosenEnv !== "apple") {
       throw new Error(`unsupported --sandbox value: ${chosenEnv} (expected "local" or "apple")`);
     }
 
+    const chosenMode: SandboxSharingMode = preferSaved
+      ? (saved?.mode ?? "ephemeral")
+      : (flagShare ? "shared" : (userDefaults.mode ?? "ephemeral"));
+    const chosenSharedName =
+      (preferSaved ? saved?.sharedName : undefined) || flagShare || userDefaults.sharedName || "default";
+
     const flagArgs = pi.getFlag("sandbox-args") as string | undefined;
     const flagImage = pi.getFlag("sandbox-image") as string | undefined;
     cfg = {
       env: chosenEnv,
+      mode: chosenMode,
+      sharedName: chosenSharedName,
       binary: (pi.getFlag("sandbox-bin") as string | undefined) || process.env.HYPERGRAVITY_BIN,
       args: splitShellArgs(flagArgs !== undefined ? flagArgs : (process.env.HYPERGRAVITY_ARGS ?? "")),
       image:
-        (preferSaved ? saved?.image : undefined) || flagImage || process.env.HYPERGRAVITY_IMAGE || DEFAULT_APPLE_IMAGE,
+        (preferSaved ? saved?.image : undefined) ||
+        flagImage ||
+        process.env.HYPERGRAVITY_IMAGE ||
+        userDefaults.image ||
+        DEFAULT_APPLE_IMAGE,
       memoryMB:
         (preferSaved && typeof saved?.memoryMB === "number" && saved.memoryMB >= 128 ? saved.memoryMB : undefined) ??
-        parsePositiveInt(process.env.HYPERGRAVITY_MEMORY, 1024, 128),
+        parsePositiveInt(process.env.HYPERGRAVITY_MEMORY, userDefaults.memoryMB ?? 1024, 128),
       cpus:
         (preferSaved && typeof saved?.cpus === "number" && saved.cpus >= 1 ? saved.cpus : undefined) ??
-        parsePositiveInt(process.env.HYPERGRAVITY_CPUS, 2, 1),
+        parsePositiveInt(process.env.HYPERGRAVITY_CPUS, userDefaults.cpus ?? 2, 1),
       network:
         preferSaved && typeof saved?.network === "boolean"
           ? saved.network
-          : process.env.HYPERGRAVITY_NO_NET !== "1",
+          : process.env.HYPERGRAVITY_NO_NET === "1"
+            ? false
+            : (userDefaults.network ?? true),
       executionMode: pi.getFlag("sandbox-parallel") === true ? "parallel" : "sequential",
       workspace: typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd(),
     };
 
-    await connect(ctx);
+    // Lazy creation: fetch upstream tool schema & instructions (~8ms) without booting any microVM!
+    const probed = await probeUpstreamSpec(cfg.binary, cfg.args);
+    if (probed) {
+      primaryToolSpec = probed.tool;
+      state.systemPrompt = probed.instructions;
+    } else if (cfg.env === "local") {
+      // Fallback: if local binary isn't discoverable for probe, eager connect surfaces the exact error.
+      await ensureClient();
+    }
+
+    bindTool(primaryToolSpec, cfg.executionMode);
+    pi.setActiveTools([primaryToolSpec.name]);
+    setStatus(state.client ? "running" : "idle", ctx);
+
     if (!preferSaved) {
       saveSessionSandbox(pi, cfg);
     }
@@ -355,49 +491,128 @@ export default function hypergravityPiExtension(pi: any): void {
 
   if (typeof pi.registerCommand === "function") {
     pi.registerCommand("sandbox", {
-      description: "Configure execution sandbox (local / Apple Debian microVM, memory, CPU, network, restart)",
+      description: "Manage execution sandbox (lazy Apple Debian microVM, shared/new, defaults, stop & reclaim RAM)",
       getArgumentCompletions: (prefix: string) =>
-        ["local", "apple", "offline", "restart", "status"]
+        ["apple", "share", "local", "offline", "stop", "ls", "default", "status"]
           .filter((s) => s.startsWith(prefix))
           .map((value) => ({ value, label: value })),
       handler: async (rawArgs: string, ctx: any) => {
-        const sub = rawArgs.trim();
+        lastCtx = ctx;
+        const parts = rawArgs.trim().split(/\s+/).filter(Boolean);
+        const sub = parts[0] ?? "";
+        const arg = parts[1];
+
         if (sub === "status") {
-          ctx?.ui?.notify?.(formatStatus(cfg), "info");
+          ctx?.ui?.notify?.(formatStatus(cfg, state.client ? "running" : "idle"), "info");
           return;
         }
         if (sub === "local") {
-          await applyUpdate(ctx, { env: "local" });
+          await applyConfig(ctx, { env: "local" });
           return;
         }
         if (sub === "apple") {
-          await applyUpdate(ctx, { env: "apple", network: true });
+          await applyConfig(ctx, { env: "apple", mode: "ephemeral", network: true });
           return;
         }
         if (sub === "offline") {
-          await applyUpdate(ctx, { env: "apple", network: false });
+          await applyConfig(ctx, { env: "apple", network: false });
           return;
         }
-        if (sub === "restart") {
-          await applyUpdate(ctx, {});
+        if (sub === "share") {
+          const name = arg || cfg.sharedName || "default";
+          await applyConfig(ctx, { env: "apple", mode: "shared", sharedName: name });
+          return;
+        }
+        if (sub === "stop") {
+          await closeClient(ctx);
+          if (arg) {
+            await stopAppleSharedSandbox(arg);
+            ctx?.ui?.notify?.(`Stopped shared sandbox '${arg}' (RAM reclaimed)`, "info");
+          } else if (cfg.env === "apple" && cfg.mode === "shared") {
+            try {
+              await stopAppleSharedSandbox(cfg.sharedName);
+            } catch {
+              // Already stopped.
+            }
+            ctx?.ui?.notify?.(`Stopped shared sandbox '${cfg.sharedName}' (RAM reclaimed)`, "info");
+          } else {
+            ctx?.ui?.notify?.("Sandbox stopped (RAM reclaimed; will boot lazily on next bash call)", "info");
+          }
+          setStatus("idle", ctx);
+          return;
+        }
+        if (sub === "ls") {
+          const live = await listAppleSharedSandboxes();
+          if (live.length === 0) {
+            ctx?.ui?.notify?.("No running shared Apple sandboxes.", "info");
+          } else {
+            const lines = live.map(
+              (s) => `${s.name} (pid=${s.pid}, ${shortImageName(s.image)}, ${s.memoryMB}M, ${s.cpus}c, ${s.network ? "net" : "offline"})`,
+            );
+            ctx?.ui?.notify?.(`Shared sandboxes:\n${lines.join("\n")}`, "info");
+          }
+          return;
+        }
+        if (sub === "default") {
+          saveUserConfig({
+            env: cfg.env,
+            mode: cfg.mode,
+            sharedName: cfg.sharedName,
+            image: cfg.image,
+            memoryMB: cfg.memoryMB,
+            cpus: cfg.cpus,
+            network: cfg.network,
+          });
+          ctx?.ui?.notify?.(`Saved default sandbox config to ${defaultUserConfigPath()}`, "info");
           return;
         }
         if (!ctx?.ui?.select) {
-          ctx?.ui?.notify?.(`Usage: /sandbox [local | apple | offline | restart | status] (${formatStatus(cfg)})`, "info");
+          ctx?.ui?.notify?.(
+            `Usage: /sandbox [apple | share <name> | local | offline | stop [name] | ls | default | status]`,
+            "info",
+          );
           return;
         }
 
+        const liveShared = await listAppleSharedSandboxes();
         const items: { label: string; run: () => Promise<void> }[] = [
-          cfg.env === "apple"
-            ? { label: "Switch to Local shell (destroy microVM & reclaim RAM)", run: () => applyUpdate(ctx, { env: "local" }) }
-            : { label: `Switch to Apple microVM (${shortImageName(cfg.image)} · ${cfg.memoryMB}M · ${cfg.cpus}c)`, run: () => applyUpdate(ctx, { env: "apple" }) },
+          {
+            label: `Apple microVM — New per session (lazy · ${shortImageName(cfg.image)} · ${cfg.memoryMB}M · ${cfg.cpus}c)`,
+            run: () => applyConfig(ctx, { env: "apple", mode: "ephemeral" }),
+          },
+          {
+            label: `Apple microVM — Attach / create shared sandbox (${liveShared.length} running)...`,
+            run: async () => {
+              const choices = [
+                ...liveShared.map(
+                  (s) => `Attach: ${s.name} (${shortImageName(s.image)} · ${s.memoryMB}M · ${s.cpus}c · ${s.network ? "net" : "offline"})`,
+                ),
+                "+ Create / attach named shared sandbox...",
+              ];
+              const picked = await ctx.ui.select("Shared Apple Sandboxes", choices);
+              if (!picked) return;
+              if (picked.startsWith("Attach: ")) {
+                const name = picked.slice("Attach: ".length).split(" ")[0]!;
+                await applyConfig(ctx, { env: "apple", mode: "shared", sharedName: name });
+              } else {
+                const name = await ctx.ui.input("Shared sandbox name (e.g. dev)", cfg.sharedName || "default");
+                if (name && name.trim()) {
+                  await applyConfig(ctx, { env: "apple", mode: "shared", sharedName: name.trim() });
+                }
+              }
+            },
+          },
+          {
+            label: "Local host shell (no VM)",
+            run: () => applyConfig(ctx, { env: "local" }),
+          },
         ];
 
         if (cfg.env === "apple") {
           items.push(
             {
-              label: `Network: ${cfg.network ? "Online -> switch to Offline (--no-net)" : "Offline -> switch to Online (vmnet)"}`,
-              run: () => applyUpdate(ctx, { network: !cfg.network }),
+              label: `Network: ${cfg.network ? "Online -> Offline (--no-net)" : "Offline -> Online (vmnet)"}`,
+              run: () => applyConfig(ctx, { network: !cfg.network }),
             },
             {
               label: `Memory: ${cfg.memoryMB} MiB (change...)`,
@@ -405,7 +620,7 @@ export default function hypergravityPiExtension(pi: any): void {
                 const choice = await ctx.ui.select("Apple microVM Memory", ["512 MiB", "1024 MiB", "2048 MiB", "4096 MiB"]);
                 if (!choice) return;
                 const mb = Number(choice.split(" ")[0]);
-                if (Number.isInteger(mb) && mb >= 128) await applyUpdate(ctx, { memoryMB: mb });
+                if (Number.isInteger(mb) && mb >= 128) await applyConfig(ctx, { memoryMB: mb });
               },
             },
             {
@@ -414,25 +629,78 @@ export default function hypergravityPiExtension(pi: any): void {
                 const choice = await ctx.ui.select("Apple microVM vCPUs", ["1", "2", "4", "8"]);
                 if (!choice) return;
                 const n = Number(choice);
-                if (Number.isInteger(n) && n >= 1) await applyUpdate(ctx, { cpus: n });
+                if (Number.isInteger(n) && n >= 1) await applyConfig(ctx, { cpus: n });
               },
             },
             {
               label: `Image: ${shortImageName(cfg.image)} (change...)`,
               run: async () => {
                 const next = await ctx.ui.input("OCI Image (must include bash)", cfg.image);
-                if (next && next.trim()) await applyUpdate(ctx, { image: next.trim() });
+                if (next && next.trim()) await applyConfig(ctx, { image: next.trim() });
               },
             },
           );
         }
 
+        if (state.client || liveShared.length > 0) {
+          items.push({
+            label: "Stop sandbox & reclaim RAM...",
+            run: async () => {
+              const stopChoices: { label: string; run: () => Promise<void> }[] = [];
+              if (state.client) {
+                stopChoices.push({
+                  label: `Stop current session connection (${formatStatus(cfg, "running")})`,
+                  run: async () => {
+                    await closeClient(ctx);
+                    setStatus("idle", ctx);
+                    ctx?.ui?.notify?.("Session sandbox disconnected (RAM reclaimed if ephemeral)", "info");
+                  },
+                });
+              }
+              for (const s of liveShared) {
+                stopChoices.push({
+                  label: `Destroy shared microVM '${s.name}' (pid=${s.pid}, ${s.memoryMB}M)`,
+                  run: async () => {
+                    if (cfg.env === "apple" && cfg.mode === "shared" && cfg.sharedName === s.name) {
+                      await closeClient(ctx);
+                      setStatus("idle", ctx);
+                    }
+                    await stopAppleSharedSandbox(s.name);
+                    ctx?.ui?.notify?.(`Destroyed shared microVM '${s.name}' (100% RAM reclaimed)`, "info");
+                  },
+                });
+              }
+              if (stopChoices.length === 1) {
+                await stopChoices[0]!.run();
+                return;
+              }
+              const pick = await ctx.ui.select("Stop & Reclaim Memory", stopChoices.map((c) => c.label));
+              const found = stopChoices.find((c) => c.label === pick);
+              if (found) await found.run();
+            },
+          });
+        }
+
         items.push({
-          label: cfg.env === "apple" ? "Restart Apple microVM (reclaim RAM & reset rootfs)" : "Restart local runtime",
-          run: () => applyUpdate(ctx, {}),
+          label: `Save as default (${defaultUserConfigPath()})`,
+          run: async () => {
+            saveUserConfig({
+              env: cfg.env,
+              mode: cfg.mode,
+              sharedName: cfg.sharedName,
+              image: cfg.image,
+              memoryMB: cfg.memoryMB,
+              cpus: cfg.cpus,
+              network: cfg.network,
+            });
+            ctx?.ui?.notify?.(`Saved default sandbox config to ${defaultUserConfigPath()}`, "info");
+          },
         });
 
-        const picked = await ctx.ui.select(`Sandbox (${formatStatus(cfg)})`, items.map((i) => i.label));
+        const picked = await ctx.ui.select(
+          `Sandbox (${formatStatus(cfg, state.client ? "running" : "idle")})`,
+          items.map((i) => i.label),
+        );
         const selected = items.find((i) => i.label === picked);
         if (selected) await selected.run();
       },

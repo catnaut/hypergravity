@@ -10,10 +10,21 @@ export {
   type ToolSpec,
 } from "./client.js";
 export {
+  defaultUserConfigPath,
+  loadUserConfig,
+  saveUserConfig,
+  type SandboxEnvKind,
+  type SandboxSharingMode,
+  type SandboxUserConfig,
+} from "./config.js";
+export {
+  listAppleSharedSandboxes,
   resolveEnvLaunch,
+  stopAppleSharedSandbox,
   type AppleEnvOptions,
   type HypergravityEnvOptions,
   type LocalEnvOptions,
+  type SharedSandboxInfo,
 } from "./env.js";
 export {
   default as hypergravityPiExtension,

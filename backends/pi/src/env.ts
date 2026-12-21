@@ -1,6 +1,10 @@
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import type { HypergravityClientOptions } from "./client.js";
+
+const execFileAsync = promisify(execFile);
 
 export interface LocalEnvOptions {
   readonly type: "local";
@@ -11,6 +15,10 @@ export interface LocalEnvOptions {
 
 export interface AppleEnvOptions {
   readonly type: "apple";
+  /** Ephemeral VM per session (default) or attach/share a named microVM across sessions & models. */
+  readonly mode?: "ephemeral" | "shared";
+  /** Shared sandbox name when mode === "shared" (default: "default"). */
+  readonly sharedName?: string;
   /** Path to compiled `hyg-env-apple` binary (default: $HYPERGRAVITY_ENV_APPLE_BIN, repo dist/bin, or "hyg-env-apple"). */
   readonly envBinary?: string;
   /** Directory containing the Linux arm64 `hyg` binary mounted read-only at /opt/hyg. */
@@ -47,6 +55,18 @@ export interface AppleEnvOptions {
   readonly args?: readonly string[];
 }
 
+export interface SharedSandboxInfo {
+  readonly name: string;
+  readonly pid: number;
+  readonly image: string;
+  readonly workspace: string;
+  readonly cpus: number;
+  readonly memoryMB: number;
+  readonly network: boolean;
+  readonly socketPath: string;
+  readonly startedAt: string;
+}
+
 export type HypergravityEnvOptions = LocalEnvOptions | AppleEnvOptions;
 
 function defaultDistBinDir(): string {
@@ -54,7 +74,7 @@ function defaultDistBinDir(): string {
   return resolve(import.meta.dirname, "../../../dist/bin");
 }
 
-function resolveLocalBinary(explicit?: string): string | undefined {
+export function resolveLocalBinary(explicit?: string): string | undefined {
   if (explicit) return explicit;
   if (process.env.HYPERGRAVITY_BIN) return process.env.HYPERGRAVITY_BIN;
   const repoBin = join(defaultDistBinDir(), "hyg");
@@ -62,7 +82,7 @@ function resolveLocalBinary(explicit?: string): string | undefined {
   return undefined;
 }
 
-function resolveAppleEnvBinary(explicit?: string): string {
+export function resolveAppleEnvBinary(explicit?: string): string {
   if (explicit) return explicit;
   if (process.env.HYPERGRAVITY_ENV_APPLE_BIN) return process.env.HYPERGRAVITY_ENV_APPLE_BIN;
   const repoBin = join(defaultDistBinDir(), "hyg-env-apple");
@@ -84,8 +104,8 @@ function resolveGuestBinDir(explicitDir: string | undefined, binName: string): s
 }
 
 /**
- * Resolves a declarative environment target ("local" or "apple" microVM) into
- * HypergravityClient launch options (`command` or `binary`/`args`).
+ * Resolves a declarative environment target ("local" or "apple" ephemeral/shared microVM)
+ * into HypergravityClient launch options (`command` or `binary`/`args`).
  */
 export function resolveEnvLaunch(
   env: HypergravityEnvOptions,
@@ -107,8 +127,11 @@ export function resolveEnvLaunch(
   const cpus = env.cpus ?? 2;
   const memoryMB = env.memoryMB ?? 1024;
 
-  const command: string[] = [
-    envBin,
+  const command: string[] = [envBin];
+  if (env.mode === "shared") {
+    command.push("attach", "--name", env.sharedName || "default");
+  }
+  command.push(
     "--image",
     image,
     "--cpus",
@@ -121,7 +144,7 @@ export function resolveEnvLaunch(
     `${guestBinDir}:/opt/hyg:ro`,
     "--mount",
     `${workspace}:${guestCwd}`,
-  ];
+  );
 
   if (env.kernel) command.push("--kernel", env.kernel);
   if (env.initfs) command.push("--initfs", env.initfs);
@@ -134,4 +157,24 @@ export function resolveEnvLaunch(
 
   command.push("--", `/opt/hyg/${guestBinName}`, "daemon", "--workdir", guestCwd, ...(env.args ?? []));
   return { command };
+}
+
+/** Lists currently running Apple shared sandboxes. */
+export async function listAppleSharedSandboxes(opts: { envBinary?: string; storeDir?: string } = {}): Promise<SharedSandboxInfo[]> {
+  const bin = resolveAppleEnvBinary(opts.envBinary);
+  const args = ["ls", ...(opts.storeDir ? ["--store", opts.storeDir] : [])];
+  try {
+    const { stdout } = await execFileAsync(bin, args, { timeout: 5000 });
+    const parsed = JSON.parse(stdout.trim() || "[]");
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Stops a named Apple shared microVM, immediately reclaiming 100% of its host RAM and rootfs clone. */
+export async function stopAppleSharedSandbox(name: string, opts: { envBinary?: string; storeDir?: string } = {}): Promise<void> {
+  const bin = resolveAppleEnvBinary(opts.envBinary);
+  const args = ["stop", name, ...(opts.storeDir ? ["--store", opts.storeDir] : [])];
+  await execFileAsync(bin, args, { timeout: 15000 });
 }
