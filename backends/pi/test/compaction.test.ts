@@ -68,6 +68,37 @@ test("runCachedCompaction preserves exact live prefix and sessionId for KV-cache
   assert.equal(comp.summary, "## Goal\nKeep KV cache hot.");
 });
 
+test("runCachedCompaction uses explicit systemPromptOverride over stale Pi base prompt", async () => {
+  const projectionMessages = [
+    { role: "system", content: "pi default prompt", toolsAdded: [{ name: "bash", description: "hyg bash" }] },
+    { role: "user", content: [{ type: "text", text: "hi" }] },
+    { role: "assistant", content: [{ type: "text", text: "ok" }] },
+  ];
+  let captured: any = null;
+  const res = await runCachedCompaction(
+    { preparation: { firstKeptEntryId: "e-2", tokensBefore: 200 } },
+    {
+      model: { provider: "deepseek", id: "deepseek-flash" },
+      getSystemPrompt: () => "stale pi base prompt with /Users/cat",
+      sessionManager: {
+        getSessionId: () => "sess-sp",
+        buildSessionProjection: () => ({ messages: projectionMessages }),
+      },
+      modelRegistry: {
+        streamSimple: async (_m: any, ctx: any) => {
+          captured = ctx;
+          return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "summary" }] }) };
+        },
+      },
+    },
+    "You are a coding agent with a single `bash` tool.\n\nRun a bash command.",
+  );
+  assert.ok(res.compaction);
+  assert.equal(captured.messages[0].role, "system");
+  assert.equal(captured.messages[0].content, "You are a coding agent with a single `bash` tool.\n\nRun a bash command.");
+  assert.deepEqual(captured.messages[0].toolsAdded, [{ name: "bash", description: "hyg bash" }]);
+});
+
 test("runCachedCompaction cancels instead of falling back when model attempts a tool call", async () => {
   const res = await runCachedCompaction(
     {

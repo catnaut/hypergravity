@@ -36,6 +36,7 @@ interface PersistedSandboxConfig {
 
 interface ExtensionState {
   client: HypergravityClient | null;
+  systemPrompt: string;
   maxWakeups: number;
   pendingWakes: Record<string, unknown>[];
   wakeups: number;
@@ -44,12 +45,16 @@ interface ExtensionState {
 const DEFAULT_APPLE_IMAGE = "docker.io/library/debian:bookworm-slim";
 const SANDBOX_ENTRY_TYPE = "hypergravity-sandbox";
 
-export const HYPERGRAVITY_SYSTEM_PROMPT = `You are an autonomous coding agent operating through a single \`bash\` tool.
-
-Rules:
-- Use standard shell commands via \`bash\` to inspect files, search code, edit files, run builds/tests, and verify results.
-- Use built-in helpers when available in PATH: \`imgcat <file>\` to inspect images, \`await <job-id>\` for zero-token waits on detached jobs, and \`alarm <seconds> [--job ID] [note]\` to schedule wakeups.
-- Be concise, factual, and verify changes before finishing.`;
+/**
+ * Programmatically derives the minimal system prompt solely from the runtime's
+ * active tool spec (composed by Go kernel plugins). Unplugging a plugin removes
+ * it from both the tool schema and the system prompt automatically.
+ */
+export function composeSystemPrompt(tool: ToolSpec): string {
+  const parts = [`You are a coding agent with a single \`${tool.name}\` tool.`];
+  if (tool.description) parts.push(tool.description);
+  return parts.join("\n\n");
+}
 
 function splitShellArgs(raw: string): string[] {
   return [...raw.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3] ?? "");
@@ -98,19 +103,6 @@ function saveSessionSandbox(pi: any, cfg: RuntimeConfig): void {
   pi.appendEntry(SANDBOX_ENTRY_TYPE, data);
 }
 
-function buildHypergravitySystemPrompt(ev: any): string {
-  const parts = [HYPERGRAVITY_SYSTEM_PROMPT];
-  const files = ev?.systemPromptOptions?.contextFiles;
-  if (Array.isArray(files) && files.length > 0) {
-    const context = files
-      .map((f: any) => (typeof f?.content === "string" ? f.content.trim() : ""))
-      .filter(Boolean)
-      .join("\n\n");
-    if (context) parts.push(context);
-  }
-  return parts.join("\n\n");
-}
-
 function wireExtension(pi: any, state: ExtensionState, enableCompaction: boolean) {
   const consumeSignals = (signals?: readonly ControlSignal[]) => {
     if (!signals) return;
@@ -129,13 +121,12 @@ function wireExtension(pi: any, state: ExtensionState, enableCompaction: boolean
     if (prev) await prev.close();
   };
 
-  const registerPrimaryTool = (primaryTool: ToolSpec, executionMode: "sequential" | "parallel") => {
-    const desc = primaryTool.description || "Execute bash command";
+  const bindTool = (primaryTool: ToolSpec, executionMode: "sequential" | "parallel") => {
+    state.systemPrompt = composeSystemPrompt(primaryTool);
     pi.registerTool({
       name: primaryTool.name,
       label: primaryTool.name,
-      description: desc,
-      promptSnippet: desc.split("\n")[0]?.slice(0, 140) || primaryTool.name,
+      description: primaryTool.description || "Run a bash command.",
       parameters: primaryTool.inputSchema,
       executionMode,
       execute: async (_toolCallId: string, params: Record<string, unknown>, signal?: AbortSignal) => {
@@ -151,9 +142,9 @@ function wireExtension(pi: any, state: ExtensionState, enableCompaction: boolean
     });
   };
 
-  pi.on("before_agent_start", (ev: any) => ({
-    systemPrompt: buildHypergravitySystemPrompt(ev),
-  }));
+  pi.on("before_agent_start", () =>
+    state.systemPrompt ? { systemPrompt: state.systemPrompt } : undefined,
+  );
 
   pi.on("agent_settled", () => {
     state.pendingWakes.length = 0;
@@ -188,10 +179,12 @@ function wireExtension(pi: any, state: ExtensionState, enableCompaction: boolean
   });
 
   if (enableCompaction) {
-    pi.on("session_before_compact", async (ev: any, ctx: any) => runCachedCompaction(ev, ctx));
+    pi.on("session_before_compact", async (ev: any, ctx: any) =>
+      runCachedCompaction(ev, ctx, state.systemPrompt || undefined),
+    );
   }
 
-  return { closeClient, registerPrimaryTool };
+  return { closeClient, bindTool };
 }
 
 /**
@@ -216,11 +209,17 @@ export async function createHypergravityPiExtension(opts: HypergravityPiExtensio
 
   const executionMode = opts.executionMode ?? "sequential";
   const enableCompaction = opts.cacheCompaction !== false;
-  const state: ExtensionState = { client, maxWakeups: opts.maxWakeups ?? 32, pendingWakes: [], wakeups: 0 };
+  const state: ExtensionState = {
+    client,
+    systemPrompt: composeSystemPrompt(primaryTool),
+    maxWakeups: opts.maxWakeups ?? 32,
+    pendingWakes: [],
+    wakeups: 0,
+  };
 
   const factory = (pi: any) => {
-    const { registerPrimaryTool } = wireExtension(pi, state, enableCompaction);
-    registerPrimaryTool(primaryTool!, executionMode);
+    const { bindTool } = wireExtension(pi, state, enableCompaction);
+    bindTool(primaryTool!, executionMode);
     pi.on("session_start", () => {
       pi.setActiveTools([primaryTool!.name]);
     });
@@ -237,8 +236,8 @@ export async function createHypergravityPiExtension(opts: HypergravityPiExtensio
 /**
  * Standard Pi 1.10.0+ extension entrypoint (`pi install` / `pi -e`).
  * Binds sandbox configuration to the Pi session (surviving `/reload`, `/resume`, `/fork`),
- * supplies a clean single-bash system prompt with guest `/workspace` cwd, and provides the
- * interactive `/sandbox` TUI command and footer status bar.
+ * programmatically composes the system prompt from active runtime plugins, and provides
+ * the interactive `/sandbox` TUI command and footer status bar.
  */
 export default function hypergravityPiExtension(pi: any): void {
   pi.registerFlag("sandbox", { description: "Execution environment: local | apple (default: HYPERGRAVITY_ENV or 'local')", type: "string" });
@@ -259,8 +258,8 @@ export default function hypergravityPiExtension(pi: any): void {
     workspace: process.cwd(),
   };
 
-  const state: ExtensionState = { client: null, maxWakeups: 32, pendingWakes: [], wakeups: 0 };
-  const { closeClient, registerPrimaryTool } = wireExtension(pi, state, true);
+  const state: ExtensionState = { client: null, systemPrompt: "", maxWakeups: 32, pendingWakes: [], wakeups: 0 };
+  const { closeClient, bindTool } = wireExtension(pi, state, true);
 
   const connect = async (ctx?: any) => {
     await closeClient(ctx);
@@ -286,7 +285,7 @@ export default function hypergravityPiExtension(pi: any): void {
         throw new Error("hypergravity daemon returned no tools from tools/list");
       }
       state.client = nextClient;
-      registerPrimaryTool(primaryTool, cfg.executionMode);
+      bindTool(primaryTool, cfg.executionMode);
       pi.setActiveTools([primaryTool.name]);
       ctx?.ui?.setStatus?.("sandbox", formatStatus(cfg));
     } catch (err) {
@@ -307,7 +306,7 @@ export default function hypergravityPiExtension(pi: any): void {
       try {
         await connect(ctx);
       } catch {
-        // Keep error surfacing on the requested switch.
+        // Surface the requested switch error below.
       }
       const msg = err instanceof Error ? err.message : String(err);
       ctx?.ui?.notify?.(`Sandbox switch failed: ${msg}`, "error");
@@ -329,10 +328,6 @@ export default function hypergravityPiExtension(pi: any): void {
 
     const reason = ev?.reason as string | undefined;
     const saved = reason === "new" ? null : loadSessionSandbox(ctx);
-
-    // Priority:
-    // - On reload/resume/fork: session-bound sandbox config always wins.
-    // - On startup: explicit --sandbox flag overrides saved session; otherwise restore saved session or env default.
     const preferSaved = Boolean(saved) && (reason === "reload" || reason === "resume" || reason === "fork" || !flagEnv);
     const chosenEnv = (
       preferSaved ? saved!.env : (flagEnv || process.env.HYPERGRAVITY_ENV || "local")
@@ -364,8 +359,6 @@ export default function hypergravityPiExtension(pi: any): void {
     };
 
     await connect(ctx);
-
-    // Bind initial sandbox choice to the session so subsequent /reload, /resume, or /fork restores it.
     if (!preferSaved) {
       saveSessionSandbox(pi, cfg);
     }

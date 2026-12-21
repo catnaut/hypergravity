@@ -142,19 +142,20 @@ test(
         assert.match(await runBash("uname -s"), /Linux/);
         assert.match(statuses.at(-1) ?? "", /^sandbox: apple \(debian:bookworm-slim .*offline\)$/);
 
-        // 2b. System prompt uses clean Hypergravity prompt with NO `<cwd>`, NO host macOS path, and NO Pi docs.
+        // 2b. System prompt is programmatically composed solely from active daemon plugins (no AGENTS.md, no <cwd>, no Pi docs).
         const spRes = await runner.emitBeforeAgentStart(
           { messageType: "user", prompt: "hi" },
           {
             selectedTools: ["bash"],
             cwd: ws,
-            contextFiles: [{ path: join(ws, "AGENTS.md"), content: "custom-project-rule" }],
+            contextFiles: [{ path: join(ws, "AGENTS.md"), content: "should-not-inject-agents-md" }],
             skills: [],
           },
         );
         const forcedPrompt = spRes.systemPromptOptions.forceSystemPrompt ?? "";
         assert.match(forcedPrompt, /single `bash` tool/);
-        assert.match(forcedPrompt, /custom-project-rule/);
+        assert.match(forcedPrompt, /imgcat/);
+        assert.doesNotMatch(forcedPrompt, /should-not-inject-agents-md/);
         assert.doesNotMatch(forcedPrompt, /<cwd>/);
         assert.doesNotMatch(forcedPrompt, new RegExp(ws.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
         assert.doesNotMatch(forcedPrompt, /Pi documentation/);
