@@ -18,6 +18,7 @@ export {
 export {
   default as hypergravityPiExtension,
   createHypergravityPiExtension,
+  HYPERGRAVITY_SYSTEM_PROMPT,
   type HypergravityPiExtensionOptions,
 } from "./extension.js";
 export {

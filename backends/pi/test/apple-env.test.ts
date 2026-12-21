@@ -142,6 +142,29 @@ test(
         assert.match(await runBash("uname -s"), /Linux/);
         assert.match(statuses.at(-1) ?? "", /^sandbox: apple \(debian:bookworm-slim .*offline\)$/);
 
+        // 2b. System prompt uses Hypergravity custom prompt + guest `/workspace` cwd (no host macOS path or Pi docs!).
+        const spRes = await runner.emitBeforeAgentStart(
+          { messageType: "user", prompt: "hi" },
+          {
+            selectedTools: ["bash"],
+            cwd: ws,
+            contextFiles: [{ path: join(ws, "AGENTS.md"), content: "rules" }],
+            skills: [],
+          },
+        );
+        assert.equal(spRes.systemPromptOptions.cwd, "/workspace");
+        assert.match(spRes.systemPromptOptions.customPrompt ?? "", /single `bash` tool/);
+        assert.match(spRes.systemPromptOptions.sections?.environment ?? "", /Isolated Linux arm64 microVM/);
+        assert.equal(spRes.systemPromptOptions.contextFiles?.[0]?.path, "/workspace/AGENTS.md");
+        assert.doesNotMatch(spRes.systemPrompt ?? "", new RegExp(ws.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+        assert.doesNotMatch(spRes.systemPrompt ?? "", /Pi documentation/);
+
+        // 2c. Session persistence survives full `/reload` (re-binds Apple Debian offline microVM instead of falling back to local!).
+        await session.extensionRunner?.emit({ type: "session_shutdown", reason: "reload" });
+        await session.extensionRunner?.emit({ type: "session_start", reason: "reload" });
+        assert.match(await runBash("uname -s"), /Linux/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \(debian:bookworm-slim .*offline\)$/);
+
         // 3. Interactive `/sandbox` menu (select option 0 = switch back to Local) destroys microVM & reclaims RAM.
         await cmd.handler("", uiCtx);
         assert.match(await runBash("uname -s"), /Darwin/);
