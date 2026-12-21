@@ -1,6 +1,8 @@
 dist/
-backends/pi/dist/
-backends/pi/node_modules/
+interfaces/pi/dist/
+interfaces/pi/node_modules/
+env/apple/.build/
+env/apple/.swiftpm/
 **/__pycache__/
 *.pyc
 .DS_Store

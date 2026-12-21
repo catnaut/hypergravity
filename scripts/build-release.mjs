@@ -15,7 +15,7 @@ function sha256(path) {
 
 function collectGoSources(dir, acc = []) {
   for (const ent of readdirSync(dir, { withFileTypes: true })) {
-    if (ent.name === ".git" || ent.name === "dist" || ent.name === "node_modules" || ent.name === "backends") continue;
+    if (ent.name === ".git" || ent.name === "dist" || ent.name === "node_modules" || ent.name === "interfaces" || ent.name === "env") continue;
     const full = join(dir, ent.name);
     if (ent.isDirectory()) collectGoSources(full, acc);
     else if (ent.name === "go.mod" || (ent.name.endsWith(".go") && !ent.name.endsWith("_test.go"))) {
@@ -32,15 +32,15 @@ for (const target of ["linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm6
   const dest = join(out, name);
   execFileSync(
     "go",
-    ["build", "-mod=readonly", "-buildvcs=false", "-trimpath", "-ldflags=-s -w -buildid=", "-o", dest, "./cmd/hyg"],
+    ["build", "-mod=readonly", "-buildvcs=false", "-trimpath", "-ldflags=-s -w -buildid=", "-o", dest, "./tools/cmd/hyg"],
     { cwd: root, stdio: "inherit", env: { ...process.env, CGO_ENABLED: "0", GOWORK: "off", GOOS, GOARCH } },
   );
   files[name] = sha256(dest);
   console.log(`built ${name}`);
 }
 
-const protoMatch = readFileSync(join(root, "hypergravity.go"), "utf8").match(/\bProtocol\s*=\s*(\d+)\b/);
-if (!protoMatch) throw new Error("failed to read Protocol from hypergravity.go");
+const protoMatch = readFileSync(join(root, "core/runtime.go"), "utf8").match(/\bProtocol\s*=\s*(\d+)\b/);
+if (!protoMatch) throw new Error("failed to read Protocol from core/runtime.go");
 const sources = Object.fromEntries(collectGoSources(root).map((rel) => [rel, sha256(join(root, rel))]));
 const manifest = { protocol: Number(protoMatch[1]), sources, files };
 writeFileSync(join(out, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");

@@ -1,0 +1,129 @@
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+import type { HypergravityClientOptions } from "./client.js";
+
+export interface LocalEnvOptions {
+  readonly type: "local";
+  readonly binary?: string;
+  readonly args?: readonly string[];
+  readonly cwd?: string;
+}
+
+export interface AppleEnvOptions {
+  readonly type: "apple";
+  /** Path to compiled `hyg-env-apple` binary (default: $HYPERGRAVITY_ENV_APPLE_BIN, repo dist/bin, or "hyg-env-apple"). */
+  readonly envBinary?: string;
+  /** Directory containing the Linux arm64 `hyg` binary mounted read-only at /opt/hyg. */
+  readonly guestBinDir?: string;
+  /** Filename of the Linux arm64 `hyg` binary inside guestBinDir (default: "hyg-linux-arm64"). */
+  readonly guestBinName?: string;
+  /** Host workspace directory mounted into the microVM via virtiofs (default: process.cwd()). */
+  readonly workspace?: string;
+  /** Working directory inside the microVM (default: "/workspace"). */
+  readonly guestCwd?: string;
+  /** OCI image reference (default: "docker.io/library/debian:bookworm-slim"). */
+  readonly image?: string;
+  /** Optional Linux arm64 vmlinux kernel path. */
+  readonly kernel?: string;
+  /** Optional vminit OCI image reference. */
+  readonly initfs?: string;
+  /** Optional image & APFS snapshot store directory. */
+  readonly storeDir?: string;
+  /** vCPU count (default: 2). */
+  readonly cpus?: number;
+  /** Memory limit in MiB (default: 1024). */
+  readonly memoryMB?: number;
+  /** Enable vmnet networking inside the microVM (default: true). */
+  readonly network?: boolean;
+  /** Enable Rosetta x86_64 emulation (default: false). */
+  readonly rosetta?: boolean;
+  /** Run tiny init inside the container for signal forwarding (default: false). */
+  readonly init?: boolean;
+  /** Additional virtiofs directory mounts ("hostDir:guestDir[:ro]"). */
+  readonly mounts?: readonly string[];
+  /** Explicit guest environment variables ("K=V"). Host process.env is never forwarded. */
+  readonly guestEnv?: readonly string[];
+  /** Extra CLI flags forwarded to `hyg daemon` inside the microVM. */
+  readonly args?: readonly string[];
+}
+
+export type HypergravityEnvOptions = LocalEnvOptions | AppleEnvOptions;
+
+function defaultDistBinDir(): string {
+  // Works from both interfaces/pi/src and interfaces/pi/dist inside the monorepo.
+  return resolve(import.meta.dirname, "../../../dist/bin");
+}
+
+function resolveAppleEnvBinary(explicit?: string): string {
+  if (explicit) return explicit;
+  if (process.env.HYPERGRAVITY_ENV_APPLE_BIN) return process.env.HYPERGRAVITY_ENV_APPLE_BIN;
+  const repoBin = join(defaultDistBinDir(), "hyg-env-apple");
+  if (existsSync(repoBin)) return repoBin;
+  return "hyg-env-apple";
+}
+
+function resolveGuestBinDir(explicitDir: string | undefined, binName: string): string {
+  const candidates = [explicitDir, process.env.HYPERGRAVITY_LINUX_BIN_DIR, defaultDistBinDir()].filter(
+    (v): v is string => Boolean(v),
+  );
+  for (const dir of candidates) {
+    const abs = resolve(dir);
+    if (existsSync(join(abs, binName))) return abs;
+  }
+  throw new Error(
+    `Apple sandbox requires ${binName} inside guestBinDir (run 'make build-release' or set HYPERGRAVITY_LINUX_BIN_DIR)`,
+  );
+}
+
+/**
+ * Resolves a declarative environment target ("local" or "apple" microVM) into
+ * HypergravityClient launch options (`command` or `binary`/`args`).
+ */
+export function resolveEnvLaunch(
+  env: HypergravityEnvOptions,
+): Pick<HypergravityClientOptions, "command" | "binary" | "args" | "cwd"> {
+  if (env.type === "local") {
+    return {
+      binary: env.binary,
+      args: env.args,
+      cwd: env.cwd,
+    };
+  }
+
+  const envBin = resolveAppleEnvBinary(env.envBinary);
+  const guestBinName = env.guestBinName || "hyg-linux-arm64";
+  const guestBinDir = resolveGuestBinDir(env.guestBinDir, guestBinName);
+  const workspace = resolve(env.workspace || process.cwd());
+  const guestCwd = env.guestCwd || "/workspace";
+  const image = env.image || process.env.HYPERGRAVITY_IMAGE || "docker.io/library/debian:bookworm-slim";
+  const cpus = env.cpus ?? 2;
+  const memoryMB = env.memoryMB ?? 1024;
+
+  const command: string[] = [
+    envBin,
+    "--image",
+    image,
+    "--cpus",
+    String(cpus),
+    "--memory",
+    String(memoryMB),
+    "--cwd",
+    guestCwd,
+    "--mount",
+    `${guestBinDir}:/opt/hyg:ro`,
+    "--mount",
+    `${workspace}:${guestCwd}`,
+  ];
+
+  if (env.kernel) command.push("--kernel", env.kernel);
+  if (env.initfs) command.push("--initfs", env.initfs);
+  if (env.storeDir) command.push("--store", env.storeDir);
+  if (env.network === false) command.push("--no-net");
+  if (env.rosetta) command.push("--rosetta");
+  if (env.init) command.push("--init");
+  for (const m of env.mounts ?? []) command.push("--mount", m);
+  for (const e of env.guestEnv ?? []) command.push("--env", e);
+
+  command.push("--", `/opt/hyg/${guestBinName}`, "daemon", "--workdir", guestCwd, ...(env.args ?? []));
+  return { command };
+}
