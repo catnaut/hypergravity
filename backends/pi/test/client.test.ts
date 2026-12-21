@@ -202,13 +202,13 @@ test("HypergravityClient supports explicit command argv for container/remote dae
   }
 });
 
-test("resolveEnvLaunch builds clean hyg-env-apple command argv without forwarding host env", () => {
+test("resolveEnvLaunch builds clean hyg-env-apple command argv with native XFS /workspace and explicit /host", () => {
   const launch = resolveEnvLaunch({
     type: "apple",
     envBinary: "/opt/hyg/hyg-env-apple",
     guestBinDir: resolve(repoRoot, "dist/bin"),
     guestBinName: "hyg",
-    workspace: "/tmp/demo-ws",
+    hostDir: "/tmp/demo-ws",
     image: "docker.io/library/debian:latest",
     cpus: 4,
     memoryMB: 2048,
@@ -220,6 +220,8 @@ test("resolveEnvLaunch builds clean hyg-env-apple command argv without forwardin
     "/opt/hyg/hyg-env-apple",
     "--image",
     "docker.io/library/debian:latest",
+    "--fs",
+    "xfs",
     "--cpus",
     "4",
     "--memory",
@@ -229,13 +231,24 @@ test("resolveEnvLaunch builds clean hyg-env-apple command argv without forwardin
     "--mount",
     `${resolve(repoRoot, "dist/bin")}:/opt/hyg:ro`,
     "--mount",
-    "/tmp/demo-ws:/workspace",
+    "/tmp/demo-ws:/host",
     "--no-net",
     "--",
     "/opt/hyg/hyg",
     "daemon",
     "--workdir",
     "/workspace",
+    "--env-note",
+    "Environment: Linux microVM (XFS with CoW reflink). Default cwd /workspace is native Linux FS; host directory is mounted at /host (virtiofs). Prefer /workspace for installs and builds; access /host only for host files.",
     "--deterministic",
   ]);
+
+  const noHost = resolveEnvLaunch({
+    type: "apple",
+    envBinary: "/opt/hyg/hyg-env-apple",
+    guestBinDir: resolve(repoRoot, "dist/bin"),
+    guestBinName: "hyg",
+    hostDir: false,
+  });
+  assert.ok(noHost.command && !noHost.command.some((a) => a.endsWith(":/host")));
 });

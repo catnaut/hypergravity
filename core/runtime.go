@@ -47,6 +47,7 @@ type PluginBinder func(fs *flag.FlagSet) func(wait WaitFunc) []kernel.Plugin
 type runtimeFlags struct {
 	stateDir        string
 	workdir         string
+	envNote         string
 	maxFrameBytes   int
 	maxDiskLogBytes int64
 }
@@ -55,6 +56,7 @@ func bindRuntimeFlags(fs *flag.FlagSet) *runtimeFlags {
 	f := &runtimeFlags{}
 	fs.StringVar(&f.stateDir, "state", os.Getenv("HYPERGRAVITY_STATE_DIR"), "session directory for socket and on-demand logs (default: temp dir)")
 	fs.StringVar(&f.workdir, "workdir", "", "working directory for commands")
+	fs.StringVar(&f.envNote, "env-note", os.Getenv("HYPERGRAVITY_ENV_NOTE"), "short environment note appended to MCP initialize.instructions")
 	fs.IntVar(&f.maxFrameBytes, "max-frame-bytes", 16<<20, "maximum JSON-RPC frame size in bytes")
 	fs.Int64Var(&f.maxDiskLogBytes, "max-disk-log-bytes", job.DefaultMaxDiskLogBytes, "maximum spilled log size per job in bytes (0 = uncapped)")
 	return f
@@ -139,6 +141,8 @@ func newRuntime(ctx context.Context, f *runtimeFlags, build func(WaitFunc) []ker
 	rt.workdir = f.workdir
 	if rt.workdir == "" {
 		rt.workdir, _ = os.Getwd()
+	} else {
+		_ = os.MkdirAll(rt.workdir, 0755)
 	}
 	rt.jobs = job.NewManager(filepath.Join(rt.runDir, "logs"), f.maxDiskLogBytes)
 
@@ -190,7 +194,7 @@ func newRuntime(ctx context.Context, f *runtimeFlags, build func(WaitFunc) []ker
 		return nil
 	}
 
-	eng, err := kernel.NewEngine(leaf, build(rt.jobs.Wait))
+	eng, err := kernel.NewEngine(leaf, build(rt.jobs.Wait), kernel.WithEnvNote(f.envNote))
 	if err != nil {
 		return nil, err
 	}

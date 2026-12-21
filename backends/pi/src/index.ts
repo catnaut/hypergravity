@@ -14,10 +14,12 @@ export {
   loadUserConfig,
   saveUserConfig,
   type SandboxEnvKind,
+  type SandboxFsType,
   type SandboxSharingMode,
   type SandboxUserConfig,
 } from "./config.js";
 export {
+  buildAppleEnvNote,
   listAppleSharedSandboxes,
   reclaimAppleSharedSandbox,
   resolveEnvLaunch,

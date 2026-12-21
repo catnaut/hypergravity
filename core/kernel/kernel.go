@@ -93,15 +93,23 @@ type ParamSpec struct {
 type ToolSpec struct {
 	Name        string      `json:"name"`
 	Description string      `json:"description"`
+	EnvNote     string      `json:"envNote,omitempty"`
 	Params      []ParamSpec `json:"params"`
 }
 
 // SystemPrompt returns the minimal, plugin-composed system prompt exposed via MCP initialize.instructions.
 func (s ToolSpec) SystemPrompt() string {
-	if s.Description == "" {
-		return fmt.Sprintf("You are a coding agent with a single `%s` tool.", s.Name)
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are a coding agent with a single `%s` tool.", s.Name)
+	if s.Description != "" {
+		b.WriteString("\n\n")
+		b.WriteString(s.Description)
 	}
-	return fmt.Sprintf("You are a coding agent with a single `%s` tool.\n\n%s", s.Name, s.Description)
+	if s.EnvNote != "" {
+		b.WriteString("\n\n")
+		b.WriteString(s.EnvNote)
+	}
+	return b.String()
 }
 
 func (s ToolSpec) InputSchema() map[string]any {
@@ -348,6 +356,9 @@ type EngineOption func(*Engine)
 
 func WithHostCaller(fn HostCaller) EngineOption          { return func(e *Engine) { e.hostCall = fn } }
 func WithSignalSink(fn func(ControlSignal)) EngineOption { return func(e *Engine) { e.onSignal = fn } }
+func WithEnvNote(note string) EngineOption {
+	return func(e *Engine) { e.Spec.EnvNote = strings.TrimSpace(note) }
+}
 
 func NewEngine(leaf Next, plugins []Plugin, opts ...EngineOption) (*Engine, error) {
 	if leaf == nil {
