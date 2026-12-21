@@ -19,6 +19,7 @@ export {
 } from "./config.js";
 export {
   listAppleSharedSandboxes,
+  reclaimAppleSharedSandbox,
   resolveEnvLaunch,
   stopAppleSharedSandbox,
   type AppleEnvOptions,

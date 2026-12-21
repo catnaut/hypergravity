@@ -8,7 +8,8 @@ let package = Package(
         .executable(name: "hyg-env-apple", targets: ["hyg-env-apple"])
     ],
     dependencies: [
-        .package(url: "https://github.com/apple/containerization.git", exact: "0.60.1")
+        // Experimental beta: upstream apple/containerization PR #1000 (virtio-balloon live memory reclamation).
+        .package(url: "https://github.com/JaewonHur/containerization.git", revision: "408d35f4022a329afb8a51fc5e113bb7d44dce49")
     ],
     targets: [
         .executableTarget(

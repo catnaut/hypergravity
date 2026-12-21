@@ -5,7 +5,12 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { HypergravityClient } from "../dist/client.js";
 import { loadUserConfig, saveUserConfig } from "../dist/config.js";
-import { listAppleSharedSandboxes, resolveEnvLaunch, stopAppleSharedSandbox } from "../dist/env.js";
+import {
+  listAppleSharedSandboxes,
+  reclaimAppleSharedSandbox,
+  resolveEnvLaunch,
+  stopAppleSharedSandbox,
+} from "../dist/env.js";
 
 const runAppleE2E = process.env.HYPERGRAVITY_TEST_APPLE_ENV === "1";
 const repoRoot = resolve(import.meta.dirname, "../../..");
@@ -142,9 +147,9 @@ test(
 
         // 2. `/sandbox offline` configures Apple Debian microVM lazily (idle until first bash call!).
         await cmd.handler("offline", uiCtx);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline · balloon\)$/);
         assert.match(await runBash("uname -s"), /Linux/);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim .*offline\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim .*offline · balloon\)$/);
 
         // 2b. System prompt is programmatically composed solely from active daemon plugins (no AGENTS.md, no <cwd>, no Pi docs).
         const spRes = await runner.emitBeforeAgentStart(
@@ -167,13 +172,13 @@ test(
         // 2c. Session persistence survives full `/reload` (re-binds Apple Debian offline microVM lazily!).
         await session.extensionRunner?.emit({ type: "session_shutdown", reason: "reload" });
         await session.extensionRunner?.emit({ type: "session_start", reason: "reload" });
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline · balloon\)$/);
         assert.match(await runBash("uname -s"), /Linux/);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim .*offline\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim .*offline · balloon\)$/);
 
         // 2d. `/sandbox stop` destroys microVM immediately -> back to idle (RAM reclaimed).
         await cmd.handler("stop", uiCtx);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline · balloon\)$/);
 
         // 3. `/sandbox local` switches back to local shell.
         await cmd.handler("local", uiCtx);
@@ -265,12 +270,81 @@ test(
   },
 );
 
+test(
+  "Beta virtio-balloon reclaims guest page cache live and deflates cleanly on next command",
+  { skip: !runAppleE2E },
+  async () => {
+    const containersDir = join(homedir(), ".cache/hypergravity/apple-env/containers");
+    const beforeContainers = new Set(existsSync(containersDir) ? readdirSync(containersDir) : []);
+    const ws = mkdtempSync(join(tmpdir(), "hyg-balloon-ws-"));
+    const name = `b-${Date.now().toString(36)}`;
+
+    const launch = resolveEnvLaunch({
+      type: "apple",
+      mode: "shared",
+      sharedName: name,
+      workspace: ws,
+      image: process.env.HYPERGRAVITY_IMAGE || "docker.io/library/debian:bookworm-slim",
+      cpus: 2,
+      memoryMB: 1024,
+      network: false,
+      balloon: true,
+      idleReclaimS: 60,
+    });
+    const client = new HypergravityClient(launch);
+
+    try {
+      await client.initialize();
+
+      // 1. Verify virtio_balloon driver bound to the VZ balloon device inside Linux.
+      const drv = await client.callTool("bash", {
+        command: "ls /sys/bus/virtio/drivers/virtio_balloon | grep '^virtio'",
+      });
+      assert.ok(!drv.isError, `virtio_balloon device not bound: ${JSON.stringify(drv)}`);
+
+      // 2. Fill 192 MiB of reclaimable Linux page cache on native ext4 (/root).
+      const fill = await client.callTool("bash", {
+        command: "dd if=/dev/zero of=/root/cache.bin bs=1M count=192 status=none && sync && cat /root/cache.bin > /dev/null",
+      });
+      assert.ok(!fill.isError, JSON.stringify(fill));
+
+      // 3. Trigger live virtio-balloon reclamation and verify memory drops substantially.
+      const report = await reclaimAppleSharedSandbox(name);
+      const match = report.match(/guest ([0-9.]+) MiB -> ([0-9.]+) MiB/);
+      assert.ok(match, `unexpected reclaim report: ${report}`);
+      const beforeMB = Number(match[1]);
+      const afterMB = Number(match[2]);
+      assert.ok(beforeMB >= 180, `expected >=180 MiB before reclaim, got ${beforeMB} (${report})`);
+      assert.ok(afterMB < beforeMB * 0.65, `expected live balloon drop (<65%), got ${beforeMB} -> ${afterMB} (${report})`);
+
+      // 4. Subsequent command immediately deflates the balloon and runs cleanly.
+      const afterCmd = await client.callTool("bash", { command: "echo deflated-ok" });
+      assert.ok(!afterCmd.isError, JSON.stringify(afterCmd));
+      assert.match(afterCmd.content.map((b) => b.text ?? "").join("\n"), /deflated-ok/);
+    } finally {
+      await client.close();
+      try {
+        await stopAppleSharedSandbox(name);
+      } catch {
+        // Ignore if never started.
+      }
+      rmSync(ws, { recursive: true, force: true });
+    }
+
+    const leaked = (existsSync(containersDir) ? readdirSync(containersDir) : []).filter((d) => !beforeContainers.has(d));
+    assert.deepEqual(leaked, [], `leaked balloon microVM dirs after stop: ${leaked}`);
+  },
+);
+
 test("user default config round-trips cleanly", () => {
   const dir = mkdtempSync(join(tmpdir(), "hyg-cfg-"));
   const p = join(dir, "config.json");
   try {
     assert.deepEqual(loadUserConfig(p), {});
-    saveUserConfig({ env: "apple", mode: "shared", sharedName: "dev", memoryMB: 2048, cpus: 4, network: false }, p);
+    saveUserConfig(
+      { env: "apple", mode: "shared", sharedName: "dev", memoryMB: 2048, cpus: 4, network: false, balloon: true, idleReclaimS: 15 },
+      p,
+    );
     assert.deepEqual(loadUserConfig(p), {
       env: "apple",
       mode: "shared",
@@ -278,6 +352,8 @@ test("user default config round-trips cleanly", () => {
       memoryMB: 2048,
       cpus: 4,
       network: false,
+      balloon: true,
+      idleReclaimS: 15,
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

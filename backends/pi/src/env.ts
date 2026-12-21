@@ -43,6 +43,10 @@ export interface AppleEnvOptions {
   readonly memoryMB?: number;
   /** Enable vmnet networking inside the microVM (default: true). */
   readonly network?: boolean;
+  /** Beta: enable live virtio-balloon idle memory reclamation (default: false unless passed). */
+  readonly balloon?: boolean;
+  /** Beta: idle seconds before auto-inflating virtio-balloon (default: 20). */
+  readonly idleReclaimS?: number;
   /** Enable Rosetta x86_64 emulation (default: false). */
   readonly rosetta?: boolean;
   /** Run tiny init inside the container for signal forwarding (default: false). */
@@ -63,6 +67,7 @@ export interface SharedSandboxInfo {
   readonly cpus: number;
   readonly memoryMB: number;
   readonly network: boolean;
+  readonly balloon?: boolean;
   readonly socketPath: string;
   readonly startedAt: string;
 }
@@ -150,6 +155,12 @@ export function resolveEnvLaunch(
   if (env.initfs) command.push("--initfs", env.initfs);
   if (env.storeDir) command.push("--store", env.storeDir);
   if (env.network === false) command.push("--no-net");
+  if (env.balloon) {
+    command.push("--balloon");
+    if (env.idleReclaimS !== undefined) {
+      command.push("--idle-reclaim-s", String(env.idleReclaimS));
+    }
+  }
   if (env.rosetta) command.push("--rosetta");
   if (env.init) command.push("--init");
   for (const m of env.mounts ?? []) command.push("--mount", m);
@@ -177,4 +188,15 @@ export async function stopAppleSharedSandbox(name: string, opts: { envBinary?: s
   const bin = resolveAppleEnvBinary(opts.envBinary);
   const args = ["stop", name, ...(opts.storeDir ? ["--store", opts.storeDir] : [])];
   await execFileAsync(bin, args, { timeout: 15000 });
+}
+
+/** Beta: asks a running named Apple shared microVM to reclaim unused memory via virtio-balloon now. */
+export async function reclaimAppleSharedSandbox(
+  name: string,
+  opts: { envBinary?: string; storeDir?: string } = {},
+): Promise<string> {
+  const bin = resolveAppleEnvBinary(opts.envBinary);
+  const args = ["reclaim", name, ...(opts.storeDir ? ["--store", opts.storeDir] : [])];
+  const { stdout } = await execFileAsync(bin, args, { timeout: 10000 });
+  return stdout.trim();
 }

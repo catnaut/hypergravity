@@ -13,6 +13,10 @@ export interface SandboxUserConfig {
   memoryMB?: number;
   cpus?: number;
   network?: boolean;
+  /** Beta: live virtio-balloon idle memory reclamation (default: true on beta). */
+  balloon?: boolean;
+  /** Beta: idle seconds before auto-inflating the virtio-balloon (default: 20). */
+  idleReclaimS?: number;
 }
 
 export function defaultUserConfigPath(): string {
@@ -36,6 +40,10 @@ export function loadUserConfig(path = defaultUserConfigPath()): SandboxUserConfi
     }
     if (typeof raw.cpus === "number" && Number.isInteger(raw.cpus) && raw.cpus >= 1) out.cpus = raw.cpus;
     if (typeof raw.network === "boolean") out.network = raw.network;
+    if (typeof raw.balloon === "boolean") out.balloon = raw.balloon;
+    if (typeof raw.idleReclaimS === "number" && Number.isInteger(raw.idleReclaimS) && raw.idleReclaimS >= 1) {
+      out.idleReclaimS = raw.idleReclaimS;
+    }
     return out;
   } catch {
     return {};

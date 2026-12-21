@@ -5,6 +5,128 @@ import ContainerizationOS
 import Darwin
 import Dispatch
 import Foundation
+import Virtualization
+import os
+
+// MARK: - Beta: Virtio-Balloon Live Memory Reclamation (apple/containerization PR #1000)
+
+final class ActivityHook: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+
+    func set(_ fn: (@Sendable () -> Void)?) {
+        lock.withLock { $0 = fn }
+    }
+
+    func fire() {
+        let fn = lock.withLock { $0 }
+        fn?()
+    }
+}
+
+struct ReclaimStats: Codable, Sendable {
+    let beforeMB: Double
+    let afterMB: Double
+    let targetMB: Double
+    let configuredMB: Double
+    let anonMB: Double
+}
+
+func alignUp1MiB(_ bytes: UInt64) -> UInt64 {
+    let mib: UInt64 = 1 << 20
+    return (bytes + mib - 1) & ~(mib - 1)
+}
+
+actor MemoryReclaimer {
+    private let container: LinuxContainer
+    private let configured: UInt64
+    private let idleThresholdNanos: UInt64
+    private var lastActivity: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var inflated: Bool = false
+    private var currentTarget: UInt64
+
+    init(container: LinuxContainer, idleReclaimS: UInt64) {
+        self.container = container
+        let cfg = alignUp1MiB(container.vm.memoryInBytes)
+        self.configured = cfg
+        self.currentTarget = cfg
+        self.idleThresholdNanos = idleReclaimS * 1_000_000_000
+    }
+
+    /// Called on every stdin byte / client request; immediately restores 100% RAM so commands never hit a latency cliff.
+    func touch() async {
+        lastActivity = DispatchTime.now().uptimeNanoseconds
+        guard inflated else { return }
+        inflated = false
+        currentTarget = configured
+        if let vm = try? await container.withVirtualMachineInstance({ $0 }) as? VZVirtualMachineInstance {
+            try? await vm.setTargetVirtualMachineMemory(size: configured)
+        }
+    }
+
+    /// Inflates the virtio-balloon to a safe working-set floor (preserving anon + slab + kernel headroom).
+    @discardableResult
+    func reclaimNow(reason: String, waitForDrop: Bool = false) async throws -> ReclaimStats {
+        let mib: UInt64 = 1 << 20
+        let beforeMem = (try? await container.statistics(categories: .memory))?.memory
+        let before = beforeMem?.usageBytes ?? 0
+        let anon = beforeMem?.anon ?? 0
+        let kernelAndSlab = (beforeMem?.slabBytes ?? 0) + (beforeMem?.kernelStackBytes ?? 0)
+        let minAllowed = alignUp1MiB(VZVirtualMachineConfiguration.minimumAllowedMemorySize)
+        let desired = alignUp1MiB(max(minAllowed, anon + kernelAndSlab + 96 * mib))
+        let target = min(configured, desired)
+
+        if target < configured {
+            guard let vm = try await container.withVirtualMachineInstance({ $0 }) as? VZVirtualMachineInstance else {
+                throw CLIError("VM instance does not expose VZVirtualMachineInstance")
+            }
+            try await vm.setTargetVirtualMachineMemory(size: target)
+            inflated = true
+            currentTarget = target
+        }
+
+        var after = before
+        if waitForDrop && target < configured {
+            var stableCount = 0
+            var prev = before
+            for i in 0..<25 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if let cur = (try? await container.statistics(categories: .memory))?.memory?.usageBytes {
+                    after = cur
+                    if i >= 4 && (prev >= cur ? prev - cur : cur - prev) < mib {
+                        stableCount += 1
+                        if stableCount >= 2 { break }
+                    } else {
+                        stableCount = 0
+                    }
+                    prev = cur
+                }
+            }
+        }
+
+        let toMB: (UInt64) -> Double = { Double($0) / Double(mib) }
+        let res = ReclaimStats(
+            beforeMB: (toMB(before) * 10).rounded() / 10,
+            afterMB: (toMB(after) * 10).rounded() / 10,
+            targetMB: (toMB(target) * 10).rounded() / 10,
+            configuredMB: (toMB(configured) * 10).rounded() / 10,
+            anonMB: (toMB(anon) * 10).rounded() / 10
+        )
+        writeStderr(
+            String(
+                format: "hyg-env-apple: balloon reclaim (%@) guest=%.1fM -> %.1fM (target=%.0fM, anon=%.1fM, max=%.0fM)\n",
+                reason, res.beforeMB, res.afterMB, res.targetMB, res.anonMB, res.configuredMB
+            )
+        )
+        return res
+    }
+
+    func checkIdle() async {
+        guard !inflated else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now >= lastActivity && (now - lastActivity) >= idleThresholdNanos else { return }
+        _ = try? await reclaimNow(reason: "idle", waitForDrop: false)
+    }
+}
 
 // MARK: - Raw non-TTY full-duplex stdio / socket adapters
 
@@ -182,14 +304,23 @@ struct SandboxInfo: Codable, Sendable {
     let cpus: Int
     let memoryMB: UInt64
     let network: Bool
+    let balloon: Bool
     let socketPath: String
     let startedAt: String
 }
 
 struct AttachRequest: Codable, Sendable {
+    let action: String?
     let command: [String]
     let cwd: String
     let env: [String]
+
+    init(action: String? = nil, command: [String] = [], cwd: String = "/workspace", env: [String] = []) {
+        self.action = action
+        self.command = command
+        self.cwd = cwd
+        self.env = env
+    }
 }
 
 func validateSandboxName(_ raw: String) throws -> String {
@@ -270,6 +401,7 @@ enum Mode {
     case attach(name: String) // Attach stdio to named shared microVM (auto-spawns lazily if stopped)
     case list // Print JSON array of live shared sandboxes
     case stop(name: String) // Stop named shared microVM and reclaim 100% RAM/disk
+    case reclaim(name: String) // Beta: trigger live virtio-balloon memory reclamation on a running shared microVM
 }
 
 struct Options {
@@ -284,6 +416,8 @@ struct Options {
     var mounts: [MountSpec] = []
     var env: [String] = []
     var network: Bool = true
+    var balloon: Bool = false
+    var idleReclaimS: UInt64 = 20
     var rosetta: Bool = false
     var useInit: Bool = false
     var command: [String] = []
@@ -317,6 +451,7 @@ struct Options {
           hyg-env-apple attach --name <id> [options] -- <cmd> ...    Attach stdio to a shared microVM (lazily booted if stopped)
           hyg-env-apple serve  --name <id> [options]                 Run a named shared microVM in foreground
           hyg-env-apple ls [--store <dir>]                           List running shared sandboxes (JSON)
+          hyg-env-apple reclaim <id> [--store <dir>]                 Beta: reclaim unused RAM live via virtio-balloon
           hyg-env-apple stop <id> [--store <dir>]                    Stop a named shared microVM and reclaim 100% RAM
 
         Options:
@@ -331,6 +466,8 @@ struct Options {
           --cwd <dir>             Working directory inside guest (default: /workspace)
           --env <K=V>             Guest environment variable (repeatable; host env is never forwarded)
           --no-net                Disable networking inside the microVM
+          --balloon               Beta: auto-reclaim idle guest RAM via virtio-balloon
+          --idle-reclaim-s <sec>  Beta: idle seconds before auto-reclaiming RAM (default: 20)
           --rosetta               Enable Rosetta x86_64 emulation
           --init                  Run tiny init inside container
           -h, --help              Show this help
@@ -341,13 +478,13 @@ struct Options {
         var opts = Options()
         var args = rawArgs
         var subcommand: String? = nil
-        if let first = args.first, ["serve", "attach", "ls", "list", "stop"].contains(first) {
+        if let first = args.first, ["serve", "attach", "ls", "list", "stop", "reclaim"].contains(first) {
             subcommand = first
             args.removeFirst()
         }
 
         var nameOpt: String? = nil
-        var stopTarget: String? = nil
+        var targetPositional: String? = nil
         var i = 0
         while i < args.count {
             let arg = args[i]
@@ -392,6 +529,12 @@ struct Options {
                 opts.env.append(try nextValue(arg))
             case "--no-net":
                 opts.network = false
+            case "--balloon":
+                opts.balloon = true
+            case "--idle-reclaim-s":
+                let raw = try nextValue(arg)
+                guard let v = UInt64(raw), v >= 1 else { throw CLIError("invalid --idle-reclaim-s value (>= 1): \(raw)") }
+                opts.idleReclaimS = v
             case "--rosetta":
                 opts.rosetta = true
             case "--init":
@@ -400,8 +543,8 @@ struct Options {
                 if arg.hasPrefix("-") {
                     throw CLIError("unknown flag: \(arg)")
                 }
-                if subcommand == "stop" && stopTarget == nil {
-                    stopTarget = try validateSandboxName(arg)
+                if (subcommand == "stop" || subcommand == "reclaim") && targetPositional == nil {
+                    targetPositional = try validateSandboxName(arg)
                 } else {
                     opts.command = Array(args[i...])
                     i = args.count
@@ -414,10 +557,15 @@ struct Options {
         case "ls", "list":
             opts.mode = .list
         case "stop":
-            guard let target = stopTarget ?? nameOpt else {
+            guard let target = targetPositional ?? nameOpt else {
                 throw CLIError("usage: hyg-env-apple stop <name>")
             }
             opts.mode = .stop(name: target)
+        case "reclaim":
+            guard let target = targetPositional ?? nameOpt else {
+                throw CLIError("usage: hyg-env-apple reclaim <name>")
+            }
+            opts.mode = .reclaim(name: target)
         case "serve":
             guard let name = nameOpt else {
                 throw CLIError("serve requires --name <id>")
@@ -475,6 +623,10 @@ struct Options {
         ]
         if let kernel { out.append(contentsOf: ["--kernel", kernel]) }
         if !network { out.append("--no-net") }
+        if balloon {
+            out.append("--balloon")
+            out.append(contentsOf: ["--idle-reclaim-s", String(idleReclaimS)])
+        }
         if rosetta { out.append("--rosetta") }
         if useInit { out.append("--init") }
         for m in mounts {
@@ -530,7 +682,6 @@ func buildManager(_ opts: Options) async throws -> (ContainerManager, Bool) {
     let kernel = Kernel(path: URL(fileURLWithPath: kernelPath), platform: .linuxArm)
     let storeURL = URL(fileURLWithPath: opts.storeDir)
     let imageStore = try ImageStore(path: storeURL)
-    let snapshots = try SnapshotManager(path: storeURL.appendingPathComponent("snapshots"))
 
     var network: (any Network)? = nil
     if opts.network {
@@ -546,10 +697,45 @@ func buildManager(_ opts: Options) async throws -> (ContainerManager, Bool) {
         initfsReference: opts.initfs,
         imageStore: imageStore,
         network: network,
-        rosetta: opts.rosetta,
-        snapshots: snapshots
+        rosetta: opts.rosetta
     )
     return (manager, network != nil)
+}
+
+/// Unpacks an OCI image once to a sparse ext4 base file and APFS-CoW clones it (~1ms, 0 extra bytes) per VM.
+func prepareCoWRootfs(
+    storeDir: String,
+    containerID: String,
+    image: Containerization.Image,
+    capacityBytes: UInt64 = 8.gib()
+) async throws -> Containerization.Mount {
+    let fm = FileManager.default
+    let storeURL = URL(fileURLWithPath: storeDir)
+    let snapDir = storeURL.appendingPathComponent("snapshots-cow")
+    try fm.createDirectory(at: snapDir, withIntermediateDirectories: true)
+
+    let digestKey = image.digest.replacingOccurrences(of: ":", with: "-")
+    let baseURL = snapDir.appendingPathComponent("\(digestKey).ext4")
+
+    if !fm.fileExists(atPath: baseURL.path) {
+        let lockPath = snapDir.appendingPathComponent("\(digestKey).lock").path
+        let lockFD = Darwin.open(lockPath, O_CREAT | O_RDWR | O_EXLOCK, 0o600)
+        defer { if lockFD >= 0 { Darwin.close(lockFD) } }
+        if !fm.fileExists(atPath: baseURL.path) {
+            let tmpURL = snapDir.appendingPathComponent("\(digestKey)-\(UUID().uuidString).tmp.ext4")
+            let unpacker = EXT4Unpacker(capacityInBytes: capacityBytes)
+            _ = try await unpacker.unpack(image, for: .current, at: tmpURL)
+            try fm.moveItem(at: tmpURL, to: baseURL)
+        }
+    }
+
+    let containerDir = storeURL.appendingPathComponent("containers").appendingPathComponent(containerID)
+    try fm.createDirectory(at: containerDir, withIntermediateDirectories: true)
+    let rootfsURL = containerDir.appendingPathComponent("rootfs.ext4")
+    if Darwin.clonefile(baseURL.path, rootfsURL.path, 0) != 0 {
+        try fm.copyItem(at: baseURL, to: rootfsURL)
+    }
+    return Containerization.Mount.block(format: "ext4", source: rootfsURL.path, destination: "/", options: [])
 }
 
 func configureContainerBase(
@@ -619,6 +805,8 @@ struct HygEnvApple {
                 exitCode = try runList(opts)
             case .stop(let name):
                 exitCode = try await runStop(name: name, opts: opts)
+            case .reclaim(let name):
+                exitCode = try runReclaim(name: name, opts: opts)
             }
             Darwin.exit(exitCode)
         } catch {
@@ -634,13 +822,17 @@ struct HygEnvApple {
         let image = try await manager.imageStore.get(reference: opts.image, pull: true)
         let containerID = "hyg-\(UUID().uuidString.prefix(12).lowercased())"
 
-        let stdinStream = FDReaderStream(fd: STDIN_FILENO)
+        let activityHook = ActivityHook()
+        let stdinStream = FDReaderStream(fd: STDIN_FILENO, onActivity: { activityHook.fire() })
         let stdoutWriter = FDWriter(fd: STDOUT_FILENO)
         let stderrWriter = FDWriter(fd: STDERR_FILENO)
+
+        let rootfs = try await prepareCoWRootfs(storeDir: opts.storeDir, containerID: containerID, image: image)
 
         let container = try await manager.create(
             containerID,
             image: image,
+            rootfs: rootfs,
             networking: hasNetwork,
             vm: VMResources(cpus: opts.cpus, memoryInBytes: opts.memoryMB.mib() + VMResources.guestMemoryOverhead)
         ) { config in
@@ -653,9 +845,32 @@ struct HygEnvApple {
 
         defer { try? manager.delete(containerID) }
         let sigStream = AsyncSignalHandler.create(notify: [SIGINT, SIGTERM])
+        let usr1Stream = AsyncSignalHandler.create(notify: [SIGUSR1])
 
         try await container.create()
         try await container.start()
+
+        let reclaimer = MemoryReclaimer(container: container, idleReclaimS: opts.idleReclaimS)
+        activityHook.set { Task { await reclaimer.touch() } }
+        let idleTask: Task<Void, Never>? = opts.balloon
+            ? Task {
+                let intervalMs = max(1000, min(5000, (opts.idleReclaimS * 1000) / 2))
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(intervalMs))
+                    if Task.isCancelled { break }
+                    await reclaimer.checkIdle()
+                }
+            }
+            : nil
+        let usr1Task = Task {
+            for await _ in usr1Stream.signals {
+                _ = try? await reclaimer.reclaimNow(reason: "sigusr1", waitForDrop: true)
+            }
+        }
+        defer {
+            idleTask?.cancel()
+            usr1Task.cancel()
+        }
 
         let status: ExitStatus = try await withThrowingTaskGroup(of: ExitStatus?.self) { group in
             group.addTask {
@@ -698,9 +913,12 @@ struct HygEnvApple {
         let image = try await manager.imageStore.get(reference: opts.image, pull: true)
         let containerID = "hyg-shared-\(name)-\(UUID().uuidString.prefix(6).lowercased())"
 
+        let rootfs = try await prepareCoWRootfs(storeDir: opts.storeDir, containerID: containerID, image: image)
+
         let container = try await manager.create(
             containerID,
             image: image,
+            rootfs: rootfs,
             networking: hasNetwork,
             vm: VMResources(cpus: opts.cpus, memoryInBytes: opts.memoryMB.mib() + VMResources.guestMemoryOverhead)
         ) { config in
@@ -717,6 +935,19 @@ struct HygEnvApple {
         try await container.create()
         try await container.start()
 
+        let reclaimer = MemoryReclaimer(container: container, idleReclaimS: opts.idleReclaimS)
+        let idleTask: Task<Void, Never>? = opts.balloon
+            ? Task {
+                let intervalMs = max(1000, min(5000, (opts.idleReclaimS * 1000) / 2))
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(intervalMs))
+                    if Task.isCancelled { break }
+                    await reclaimer.checkIdle()
+                }
+            }
+            : nil
+        defer { idleTask?.cancel() }
+
         let wsMount = opts.mounts.first(where: { $0.destination == opts.cwd })?.source ?? opts.mounts.last?.source ?? ""
         let info = SandboxInfo(
             name: name,
@@ -726,6 +957,7 @@ struct HygEnvApple {
             cpus: opts.cpus,
             memoryMB: opts.memoryMB,
             network: hasNetwork,
+            balloon: opts.balloon,
             socketPath: sockPath,
             startedAt: ISO8601DateFormatter().string(from: Date())
         )
@@ -751,7 +983,12 @@ struct HygEnvApple {
                     let cflags = Darwin.fcntl(clientFD, F_GETFL)
                     _ = Darwin.fcntl(clientFD, F_SETFL, cflags & ~O_NONBLOCK)
                     Task.detached {
-                        await handleSharedClient(clientFD: clientFD, container: container, baseEnv: opts.env)
+                        await handleSharedClient(
+                            clientFD: clientFD,
+                            container: container,
+                            baseEnv: opts.env,
+                            reclaimer: reclaimer
+                        )
                     }
                 } else if errno == EINTR {
                     continue
@@ -775,17 +1012,39 @@ struct HygEnvApple {
         return 0
     }
 
-    static func handleSharedClient(clientFD: Int32, container: LinuxContainer, baseEnv: [String]) async {
+    static func handleSharedClient(
+        clientFD: Int32,
+        container: LinuxContainer,
+        baseEnv: [String],
+        reclaimer: MemoryReclaimer
+    ) async {
         defer { Darwin.close(clientFD) }
         guard let (line, remainder) = readFirstLine(fd: clientFD),
-              let req = try? JSONDecoder().decode(AttachRequest.self, from: line),
-              !req.command.isEmpty
+              let req = try? JSONDecoder().decode(AttachRequest.self, from: line)
         else {
             return
         }
 
+        if req.action == "reclaim" {
+            do {
+                let stats = try await reclaimer.reclaimNow(reason: "manual", waitForDrop: true)
+                var out = try JSONEncoder().encode(stats)
+                out.append(0x0A)
+                try? writeAll(fd: clientFD, data: out)
+            } catch {
+                let msg = "{\"error\":\"\(error)\"}\n"
+                try? writeAll(fd: clientFD, data: Data(msg.utf8))
+            }
+            return
+        }
+
+        guard !req.command.isEmpty else { return }
+        await reclaimer.touch()
+
         let execID = "exec-\(UUID().uuidString.prefix(10).lowercased())"
-        let reader = FDReaderStream(fd: clientFD, initialData: remainder)
+        let reader = FDReaderStream(fd: clientFD, initialData: remainder, onActivity: {
+            Task { await reclaimer.touch() }
+        })
         let stdoutWriter = FDWriter(fd: clientFD)
         let stderrWriter = FDWriter(fd: STDERR_FILENO)
 
@@ -873,56 +1132,45 @@ struct HygEnvApple {
         header.append(0x0A)
         try writeAll(fd: fd, data: header)
 
-        // Bridge STDIN_FILENO -> socket, and socket -> STDOUT_FILENO in full duplex.
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        var buf = [UInt8](repeating: 0, count: 65536)
-                        while true {
-                            let n = Darwin.read(STDIN_FILENO, &buf, buf.count)
-                            if n > 0 {
-                                if (try? writeAll(fd: fd, data: Data(bytes: buf, count: n))) == nil {
-                                    break
-                                }
-                            } else if n == 0 {
-                                _ = Darwin.shutdown(fd, SHUT_WR)
-                                break
-                            } else if errno == EINTR {
-                                continue
-                            } else {
-                                break
-                            }
-                        }
-                        cont.resume()
+        // Pump STDIN -> socket in the background; return immediately when remote stdout closes.
+        DispatchQueue.global(qos: .userInitiated).async {
+            var buf = [UInt8](repeating: 0, count: 65536)
+            while true {
+                let n = Darwin.read(STDIN_FILENO, &buf, buf.count)
+                if n > 0 {
+                    if (try? writeAll(fd: fd, data: Data(bytes: buf, count: n))) == nil {
+                        break
                     }
+                } else if n == 0 {
+                    _ = Darwin.shutdown(fd, SHUT_WR)
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    break
                 }
             }
-            group.addTask {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        var buf = [UInt8](repeating: 0, count: 65536)
-                        while true {
-                            let n = Darwin.read(fd, &buf, buf.count)
-                            if n > 0 {
-                                if (try? writeAll(fd: STDOUT_FILENO, data: Data(bytes: buf, count: n))) == nil {
-                                    break
-                                }
-                            } else if n == 0 {
-                                break
-                            } else if errno == EINTR {
-                                continue
-                            } else {
-                                break
-                            }
+        }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var buf = [UInt8](repeating: 0, count: 65536)
+                while true {
+                    let n = Darwin.read(fd, &buf, buf.count)
+                    if n > 0 {
+                        if (try? writeAll(fd: STDOUT_FILENO, data: Data(bytes: buf, count: n))) == nil {
+                            break
                         }
-                        cont.resume()
+                    } else if n == 0 {
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else {
+                        break
                     }
                 }
+                cont.resume()
             }
-            // Exit as soon as remote stdout closes (guest hyg daemon exited).
-            await group.next()
-            group.cancelAll()
         }
         return 0
     }
@@ -963,5 +1211,35 @@ struct HygEnvApple {
         try? FileManager.default.removeItem(at: metaURL)
         _ = Darwin.unlink(sockPath)
         return 0
+    }
+
+    static func runReclaim(name: String, opts: Options) throws -> Int32 {
+        let dir = try sandboxesDir(storeDir: opts.storeDir)
+        let sockPath = dir.appendingPathComponent("\(name).sock").path
+        guard let fd = connectUnixSocket(at: sockPath) else {
+            writeStderr("hyg-env-apple: shared sandbox '\(name)' is not running\n")
+            return 1
+        }
+        defer { Darwin.close(fd) }
+
+        var payload = try JSONEncoder().encode(AttachRequest(action: "reclaim"))
+        payload.append(0x0A)
+        try writeAll(fd: fd, data: payload)
+
+        guard let (line, _) = readFirstLine(fd: fd) else {
+            throw CLIError("no reply from shared sandbox '\(name)'")
+        }
+        if let stats = try? JSONDecoder().decode(ReclaimStats.self, from: line) {
+            let msg = String(
+                format: "reclaimed '%@': guest %.1f MiB -> %.1f MiB (balloon target %.0f MiB / %.0f MiB, anon %.1f MiB)\n",
+                name, stats.beforeMB, stats.afterMB, stats.targetMB, stats.configuredMB, stats.anonMB
+            )
+            try writeAll(fd: STDOUT_FILENO, data: Data(msg.utf8))
+            return 0
+        }
+        var raw = line
+        raw.append(0x0A)
+        try writeAll(fd: STDOUT_FILENO, data: raw)
+        return 1
     }
 }

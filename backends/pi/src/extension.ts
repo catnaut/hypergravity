@@ -13,6 +13,7 @@ import {
 } from "./config.js";
 import {
   listAppleSharedSandboxes,
+  reclaimAppleSharedSandbox,
   resolveEnvLaunch,
   resolveLocalBinary,
   stopAppleSharedSandbox,
@@ -37,6 +38,8 @@ interface RuntimeConfig {
   memoryMB: number;
   cpus: number;
   network: boolean;
+  balloon: boolean;
+  idleReclaimS: number;
   executionMode: "sequential" | "parallel";
   workspace: string;
 }
@@ -49,6 +52,8 @@ interface PersistedSandboxConfig {
   memoryMB?: number;
   cpus?: number;
   network?: boolean;
+  balloon?: boolean;
+  idleReclaimS?: number;
 }
 
 interface ExtensionState {
@@ -85,7 +90,8 @@ function formatStatus(cfg: RuntimeConfig, lifecycle: "idle" | "starting" | "runn
   if (cfg.env === "local") return lifecycle === "idle" ? "sandbox: local · idle" : "sandbox: local";
   const net = cfg.network ? "net" : "offline";
   const tag = cfg.mode === "shared" ? `shared:${cfg.sharedName}` : "new";
-  return `sandbox: apple [${tag}] · ${lifecycle} (${shortImageName(cfg.image)} · ${cfg.memoryMB}M · ${cfg.cpus}c · ${net})`;
+  const balloon = cfg.balloon ? " · balloon" : "";
+  return `sandbox: apple [${tag}] · ${lifecycle} (${shortImageName(cfg.image)} · ${cfg.memoryMB}M · ${cfg.cpus}c · ${net}${balloon})`;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number, min: number): number {
@@ -119,6 +125,8 @@ function saveSessionSandbox(pi: any, cfg: RuntimeConfig): void {
     memoryMB: cfg.memoryMB,
     cpus: cfg.cpus,
     network: cfg.network,
+    balloon: cfg.balloon,
+    idleReclaimS: cfg.idleReclaimS,
   };
   pi.appendEntry(SANDBOX_ENTRY_TYPE, data);
 }
@@ -308,6 +316,7 @@ export default function hypergravityPiExtension(pi: any): void {
   pi.registerFlag("sandbox-args", { description: "Extra flags passed to the runtime daemon (use --sandbox-args='...')", type: "string" });
   pi.registerFlag("sandbox-max-wakeups", { description: "Maximum alarm wakeups per turn (default: 32)", type: "string" });
   pi.registerFlag("sandbox-parallel", { description: "Enable parallel bash execution mode", type: "boolean", default: false });
+  pi.registerFlag("sandbox-no-balloon", { description: "Beta: disable live virtio-balloon idle memory reclamation", type: "boolean", default: false });
 
   let cfg: RuntimeConfig = {
     env: "local",
@@ -318,6 +327,8 @@ export default function hypergravityPiExtension(pi: any): void {
     memoryMB: 1024,
     cpus: 2,
     network: true,
+    balloon: true,
+    idleReclaimS: 20,
     executionMode: "sequential",
     workspace: process.cwd(),
   };
@@ -348,6 +359,8 @@ export default function hypergravityPiExtension(pi: any): void {
           memoryMB: cfg.memoryMB,
           cpus: cfg.cpus,
           network: cfg.network,
+          balloon: cfg.balloon,
+          idleReclaimS: cfg.idleReclaimS,
           args: cfg.args,
         })
       : resolveEnvLaunch({ type: "local", binary: cfg.binary, args: cfg.args });
@@ -466,6 +479,19 @@ export default function hypergravityPiExtension(pi: any): void {
           : process.env.HYPERGRAVITY_NO_NET === "1"
             ? false
             : (userDefaults.network ?? true),
+      balloon:
+        preferSaved && typeof saved?.balloon === "boolean"
+          ? saved.balloon
+          : pi.getFlag("sandbox-no-balloon") === true
+            ? false
+            : process.env.HYPERGRAVITY_BALLOON === "0"
+              ? false
+              : process.env.HYPERGRAVITY_BALLOON === "1"
+                ? true
+                : (userDefaults.balloon ?? true),
+      idleReclaimS:
+        (preferSaved && typeof saved?.idleReclaimS === "number" && saved.idleReclaimS >= 1 ? saved.idleReclaimS : undefined) ??
+        parsePositiveInt(process.env.HYPERGRAVITY_IDLE_RECLAIM_S, userDefaults.idleReclaimS ?? 20, 1),
       executionMode: pi.getFlag("sandbox-parallel") === true ? "parallel" : "sequential",
       workspace: typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd(),
     };
@@ -493,7 +519,7 @@ export default function hypergravityPiExtension(pi: any): void {
     pi.registerCommand("sandbox", {
       description: "Manage execution sandbox (lazy Apple Debian microVM, shared/new, defaults, stop & reclaim RAM)",
       getArgumentCompletions: (prefix: string) =>
-        ["apple", "share", "local", "offline", "stop", "ls", "default", "status"]
+        ["apple", "share", "local", "offline", "balloon", "reclaim", "stop", "ls", "default", "status"]
           .filter((s) => s.startsWith(prefix))
           .map((value) => ({ value, label: value })),
       handler: async (rawArgs: string, ctx: any) => {
@@ -521,6 +547,21 @@ export default function hypergravityPiExtension(pi: any): void {
         if (sub === "share") {
           const name = arg || cfg.sharedName || "default";
           await applyConfig(ctx, { env: "apple", mode: "shared", sharedName: name });
+          return;
+        }
+        if (sub === "balloon") {
+          const next = arg === "on" ? true : arg === "off" ? false : !cfg.balloon;
+          await applyConfig(ctx, { balloon: next });
+          return;
+        }
+        if (sub === "reclaim") {
+          const target = arg || (cfg.env === "apple" && cfg.mode === "shared" ? cfg.sharedName : undefined);
+          if (!target) {
+            ctx?.ui?.notify?.("Usage: /sandbox reclaim <shared-name> (ephemeral VMs auto-reclaim when idle)", "info");
+            return;
+          }
+          const msg = await reclaimAppleSharedSandbox(target);
+          ctx?.ui?.notify?.(msg || `Triggered virtio-balloon memory reclaim on '${target}'`, "info");
           return;
         }
         if (sub === "stop") {
@@ -562,13 +603,15 @@ export default function hypergravityPiExtension(pi: any): void {
             memoryMB: cfg.memoryMB,
             cpus: cfg.cpus,
             network: cfg.network,
+            balloon: cfg.balloon,
+            idleReclaimS: cfg.idleReclaimS,
           });
           ctx?.ui?.notify?.(`Saved default sandbox config to ${defaultUserConfigPath()}`, "info");
           return;
         }
         if (!ctx?.ui?.select) {
           ctx?.ui?.notify?.(
-            `Usage: /sandbox [apple | share <name> | local | offline | stop [name] | ls | default | status]`,
+            `Usage: /sandbox [apple | share <name> | local | offline | balloon | reclaim <name> | stop [name] | ls | default | status]`,
             "info",
           );
           return;
@@ -615,6 +658,10 @@ export default function hypergravityPiExtension(pi: any): void {
               run: () => applyConfig(ctx, { network: !cfg.network }),
             },
             {
+              label: `Memory balloon (beta): ${cfg.balloon ? `On (idle ${cfg.idleReclaimS}s) -> Off` : "Off -> On (auto-reclaim)"}`,
+              run: () => applyConfig(ctx, { balloon: !cfg.balloon }),
+            },
+            {
               label: `Memory: ${cfg.memoryMB} MiB (change...)`,
               run: async () => {
                 const choice = await ctx.ui.select("Apple microVM Memory", ["512 MiB", "1024 MiB", "2048 MiB", "4096 MiB"]);
@@ -640,6 +687,16 @@ export default function hypergravityPiExtension(pi: any): void {
               },
             },
           );
+        }
+
+        if (cfg.env === "apple" && cfg.mode === "shared" && liveShared.some((s) => s.name === cfg.sharedName)) {
+          items.push({
+            label: `Reclaim unused RAM now ('${cfg.sharedName}' via virtio-balloon)`,
+            run: async () => {
+              const msg = await reclaimAppleSharedSandbox(cfg.sharedName);
+              ctx?.ui?.notify?.(msg || `Triggered balloon reclaim on '${cfg.sharedName}'`, "info");
+            },
+          });
         }
 
         if (state.client || liveShared.length > 0) {
@@ -692,6 +749,8 @@ export default function hypergravityPiExtension(pi: any): void {
               memoryMB: cfg.memoryMB,
               cpus: cfg.cpus,
               network: cfg.network,
+              balloon: cfg.balloon,
+              idleReclaimS: cfg.idleReclaimS,
             });
             ctx?.ui?.notify?.(`Saved default sandbox config to ${defaultUserConfigPath()}`, "info");
           },
