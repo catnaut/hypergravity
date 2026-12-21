@@ -24,7 +24,6 @@ interface RuntimeConfig {
   network: boolean;
   executionMode: "sequential" | "parallel";
   workspace: string;
-  guestCwd: string;
 }
 
 interface PersistedSandboxConfig {
@@ -50,8 +49,7 @@ export const HYPERGRAVITY_SYSTEM_PROMPT = `You are an autonomous coding agent op
 Rules:
 - Use standard shell commands via \`bash\` to inspect files, search code, edit files, run builds/tests, and verify results.
 - Use built-in helpers when available in PATH: \`imgcat <file>\` to inspect images, \`await <job-id>\` for zero-token waits on detached jobs, and \`alarm <seconds> [--job ID] [note]\` to schedule wakeups.
-- Be concise, factual, and verify changes before finishing.
-- Work strictly inside the reported working directory; never assume paths outside the execution environment.`;
+- Be concise, factual, and verify changes before finishing.`;
 
 function splitShellArgs(raw: string): string[] {
   return [...raw.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3] ?? "");
@@ -100,53 +98,20 @@ function saveSessionSandbox(pi: any, cfg: RuntimeConfig): void {
   pi.appendEntry(SANDBOX_ENTRY_TYPE, data);
 }
 
-function remapHostPath(filePath: string, hostWorkspace: string, guestCwd: string): string {
-  const normHost = hostWorkspace.replace(/\/+$/, "");
-  if (filePath === normHost) return guestCwd;
-  if (filePath.startsWith(normHost + "/")) {
-    return guestCwd.replace(/\/+$/, "") + filePath.slice(normHost.length);
+function buildHypergravitySystemPrompt(ev: any): string {
+  const parts = [HYPERGRAVITY_SYSTEM_PROMPT];
+  const files = ev?.systemPromptOptions?.contextFiles;
+  if (Array.isArray(files) && files.length > 0) {
+    const context = files
+      .map((f: any) => (typeof f?.content === "string" ? f.content.trim() : ""))
+      .filter(Boolean)
+      .join("\n\n");
+    if (context) parts.push(context);
   }
-  return filePath;
+  return parts.join("\n\n");
 }
 
-function applySystemPrompt(ev: any, cfg: RuntimeConfig): void {
-  const opts = ev?.systemPromptOptions;
-  if (!opts || typeof opts !== "object") return;
-
-  opts.customPrompt = HYPERGRAVITY_SYSTEM_PROMPT;
-  opts.sections = opts.sections && typeof opts.sections === "object" ? opts.sections : {};
-
-  if (cfg.env === "apple") {
-    opts.cwd = cfg.guestCwd;
-    if (Array.isArray(opts.contextFiles)) {
-      opts.contextFiles = opts.contextFiles.map((f: any) =>
-        f && typeof f.path === "string"
-          ? { ...f, path: remapHostPath(f.path, cfg.workspace, cfg.guestCwd) }
-          : f,
-      );
-    }
-    if (Array.isArray(opts.skills)) {
-      const normHost = cfg.workspace.replace(/\/+$/, "");
-      opts.skills = opts.skills
-        .filter((s: any) => typeof s?.filePath === "string" && (s.filePath === normHost || s.filePath.startsWith(normHost + "/")))
-        .map((s: any) => ({ ...s, filePath: remapHostPath(s.filePath, cfg.workspace, cfg.guestCwd) }));
-    }
-    opts.sections.environment = [
-      `Isolated Linux arm64 microVM (${shortImageName(cfg.image)}, ${cfg.memoryMB} MiB RAM, ${cfg.cpus} vCPUs, network: ${cfg.network ? "enabled" : "disabled"}).`,
-      `The project workspace is mounted at ${cfg.guestCwd}. Treat ${cfg.guestCwd} as the root working directory.`,
-    ].join(" ");
-  } else {
-    opts.cwd = cfg.workspace;
-    opts.sections.environment = `Local host shell at ${cfg.workspace}.`;
-  }
-}
-
-function wireExtension(
-  pi: any,
-  state: ExtensionState,
-  enableCompaction: boolean,
-  getConfig: () => RuntimeConfig,
-) {
+function wireExtension(pi: any, state: ExtensionState, enableCompaction: boolean) {
   const consumeSignals = (signals?: readonly ControlSignal[]) => {
     if (!signals) return;
     for (const sig of signals) {
@@ -186,9 +151,9 @@ function wireExtension(
     });
   };
 
-  pi.on("before_agent_start", (ev: any) => {
-    applySystemPrompt(ev, getConfig());
-  });
+  pi.on("before_agent_start", (ev: any) => ({
+    systemPrompt: buildHypergravitySystemPrompt(ev),
+  }));
 
   pi.on("agent_settled", () => {
     state.pendingWakes.length = 0;
@@ -252,34 +217,9 @@ export async function createHypergravityPiExtension(opts: HypergravityPiExtensio
   const executionMode = opts.executionMode ?? "sequential";
   const enableCompaction = opts.cacheCompaction !== false;
   const state: ExtensionState = { client, maxWakeups: opts.maxWakeups ?? 32, pendingWakes: [], wakeups: 0 };
-  const fixedCfg: RuntimeConfig =
-    opts.sandbox?.type === "apple"
-      ? {
-          env: "apple",
-          args: [...(opts.sandbox.args ?? [])],
-          image: opts.sandbox.image || DEFAULT_APPLE_IMAGE,
-          memoryMB: opts.sandbox.memoryMB ?? 1024,
-          cpus: opts.sandbox.cpus ?? 2,
-          network: opts.sandbox.network !== false,
-          executionMode,
-          workspace: opts.sandbox.workspace || opts.cwd || process.cwd(),
-          guestCwd: opts.sandbox.guestCwd || "/workspace",
-        }
-      : {
-          env: "local",
-          binary: opts.sandbox?.binary ?? opts.binary,
-          args: [...(opts.sandbox?.args ?? opts.args ?? [])],
-          image: DEFAULT_APPLE_IMAGE,
-          memoryMB: 1024,
-          cpus: 2,
-          network: true,
-          executionMode,
-          workspace: opts.sandbox?.cwd ?? opts.cwd ?? process.cwd(),
-          guestCwd: "/workspace",
-        };
 
   const factory = (pi: any) => {
-    const { registerPrimaryTool } = wireExtension(pi, state, enableCompaction, () => fixedCfg);
+    const { registerPrimaryTool } = wireExtension(pi, state, enableCompaction);
     registerPrimaryTool(primaryTool!, executionMode);
     pi.on("session_start", () => {
       pi.setActiveTools([primaryTool!.name]);
@@ -317,11 +257,10 @@ export default function hypergravityPiExtension(pi: any): void {
     network: true,
     executionMode: "sequential",
     workspace: process.cwd(),
-    guestCwd: "/workspace",
   };
 
   const state: ExtensionState = { client: null, maxWakeups: 32, pendingWakes: [], wakeups: 0 };
-  const { closeClient, registerPrimaryTool } = wireExtension(pi, state, true, () => cfg);
+  const { closeClient, registerPrimaryTool } = wireExtension(pi, state, true);
 
   const connect = async (ctx?: any) => {
     await closeClient(ctx);
@@ -331,7 +270,6 @@ export default function hypergravityPiExtension(pi: any): void {
         ? resolveEnvLaunch({
             type: "apple",
             workspace: cfg.workspace,
-            guestCwd: cfg.guestCwd,
             image: cfg.image,
             memoryMB: cfg.memoryMB,
             cpus: cfg.cpus,
@@ -423,7 +361,6 @@ export default function hypergravityPiExtension(pi: any): void {
           : process.env.HYPERGRAVITY_NO_NET !== "1",
       executionMode: pi.getFlag("sandbox-parallel") === true ? "parallel" : "sequential",
       workspace: typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd(),
-      guestCwd: "/workspace",
     };
 
     await connect(ctx);
