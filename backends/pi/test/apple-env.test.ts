@@ -299,7 +299,7 @@ test("user default config round-trips cleanly", () => {
   const p = join(dir, "config.json");
   try {
     assert.deepEqual(loadUserConfig(p), {});
-    saveUserConfig({ env: "apple", mode: "shared", sharedName: "dev", fs: "xfs", hostMount: true, memoryMB: 2048, cpus: 4, network: false }, p);
+    saveUserConfig({ env: "apple", mode: "shared", sharedName: "dev", fs: "xfs", hostMount: true, memoryMB: 2048, diskGB: 256, cpus: 4, network: false }, p);
     assert.deepEqual(loadUserConfig(p), {
       env: "apple",
       mode: "shared",
@@ -307,6 +307,7 @@ test("user default config round-trips cleanly", () => {
       fs: "xfs",
       hostMount: true,
       memoryMB: 2048,
+      diskGB: 256,
       cpus: 4,
       network: false,
     });

@@ -5,6 +5,20 @@ import ContainerizationOS
 import Darwin
 import Dispatch
 import Foundation
+import os
+
+final class ActivityHook: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+
+    func set(_ fn: (@Sendable () -> Void)?) {
+        lock.withLock { $0 = fn }
+    }
+
+    func fire() {
+        let fn = lock.withLock { $0 }
+        fn?()
+    }
+}
 
 /// Periodically issues guest FITRIM via vminitd once a shared sandbox is idle, punching holes back to APFS with zero active-I/O overhead.
 actor IdleDiskTrimmer {
@@ -305,6 +319,7 @@ struct Options {
     var storeDir: String = Options.defaultStoreDir()
     var cpus: Int = 2
     var memoryMB: UInt64 = 1024
+    var diskGB: UInt64 = XfsTemplate.defaultSizeGB
     var cwd: String = "/workspace"
     var mounts: [MountSpec] = []
     var env: [String] = []
@@ -353,6 +368,7 @@ struct Options {
           --store <dir>           Image & APFS CoW snapshot store (default: ~/.cache/hypergravity/apple-env)
           --cpus <n>              vCPU count (default: 2)
           --memory <MiB>          Memory limit in MiB (default: 1024)
+          --disk <GiB>            Sparse virtual disk cap in GiB (default: 64; XFS: 16|64|256)
           --mount <src:dst[:ro]>  Share host directory into guest via virtiofs (repeatable)
           --cwd <dir>             Working directory inside guest (default: /workspace)
           --env <K=V>             Guest environment variable (repeatable; host env is never forwarded)
@@ -411,6 +427,10 @@ struct Options {
                 let raw = try nextValue(arg)
                 guard let v = UInt64(raw), v >= 128 else { throw CLIError("invalid --memory value (MiB >= 128): \(raw)") }
                 opts.memoryMB = v
+            case "--disk":
+                let raw = try nextValue(arg)
+                guard let v = UInt64(raw), v >= 4 else { throw CLIError("invalid --disk value (GiB >= 4): \(raw)") }
+                opts.diskGB = v
             case "--cwd":
                 opts.cwd = try nextValue(arg)
             case "--mount":
@@ -504,6 +524,7 @@ struct Options {
             "--store", storeDir,
             "--cpus", String(cpus),
             "--memory", String(memoryMB),
+            "--disk", String(diskGB),
             "--cwd", cwd,
             "--fs", fsType,
         ]
@@ -593,7 +614,7 @@ func prepareCoWRootfs(
     containerID: String,
     image: Containerization.Image,
     fsType: String,
-    capacityBytes: UInt64 = 8.gib()
+    diskGB: UInt64
 ) async throws -> Containerization.Mount {
     let fm = FileManager.default
     let storeURL = URL(fileURLWithPath: storeDir)
@@ -602,10 +623,13 @@ func prepareCoWRootfs(
 
     let digestKey = image.digest.replacingOccurrences(of: ":", with: "-")
     var activeFS = fsType
-    var baseURL = snapDir.appendingPathComponent("\(digestKey).\(activeFS)")
+    if activeFS == "xfs" && !XfsTemplate.supportedSizesGB.contains(diskGB) {
+        throw CLIError("unsupported XFS --disk size \(diskGB) GiB (supported: 16, 64, 256)")
+    }
+    var baseURL = snapDir.appendingPathComponent("\(digestKey)-\(diskGB)g.\(activeFS)")
 
     if !fm.fileExists(atPath: baseURL.path) {
-        let lockPath = snapDir.appendingPathComponent("\(digestKey)-\(activeFS).lock").path
+        let lockPath = snapDir.appendingPathComponent("\(digestKey)-\(diskGB)g-\(activeFS).lock").path
         let lockFD = Darwin.open(lockPath, O_CREAT | O_RDWR | O_EXLOCK, 0o600)
         defer { if lockFD >= 0 { Darwin.close(lockFD) } }
 
@@ -617,18 +641,18 @@ func prepareCoWRootfs(
                         storeURL: storeURL,
                         image: image,
                         destination: baseURL,
-                        ext4CapacityBytes: capacityBytes
+                        diskGB: diskGB
                     )
                 } catch {
                     writeStderr("hyg-env-apple: warning: XFS snapshot build failed (\(error)); falling back to ext4\n")
                     activeFS = "ext4"
-                    baseURL = snapDir.appendingPathComponent("\(digestKey).ext4")
+                    baseURL = snapDir.appendingPathComponent("\(digestKey)-\(diskGB)g.ext4")
                 }
             }
             if activeFS == "ext4" && !fm.fileExists(atPath: baseURL.path) {
                 let tmpURL = snapDir.appendingPathComponent("\(digestKey)-\(UUID().uuidString).tmp.ext4")
                 defer { try? fm.removeItem(at: tmpURL) }
-                let unpacker = EXT4Unpacker(capacityInBytes: capacityBytes)
+                let unpacker = EXT4Unpacker(capacityInBytes: diskGB.gib())
                 _ = try await unpacker.unpack(image, for: .current, at: tmpURL)
                 try fm.moveItem(at: tmpURL, to: baseURL)
             }
@@ -644,13 +668,13 @@ func prepareCoWRootfs(
     return Containerization.Mount.block(format: activeFS, source: rootfsURL.path, destination: "/", options: [])
 }
 
-/// Converts an unpacked OCI image into a cached 16 GiB sparse XFS v5 (reflink=1) rootfs once via a helper microVM.
+/// Converts an unpacked OCI image into a cached sparse XFS v5 (reflink=1) rootfs once via a helper microVM.
 private func buildXfsSnapshot(
     manager: inout ContainerManager,
     storeURL: URL,
     image: Containerization.Image,
     destination: URL,
-    ext4CapacityBytes: UInt64
+    diskGB: UInt64
 ) async throws {
     let fm = FileManager.default
     let convID = "hyg-mkxfs-\(UUID().uuidString.prefix(8).lowercased())"
@@ -659,13 +683,13 @@ private func buildXfsSnapshot(
     defer { try? manager.delete(convID) }
 
     let tmpExt4 = convDir.appendingPathComponent("src.ext4")
-    let unpacker = EXT4Unpacker(capacityInBytes: ext4CapacityBytes)
+    let unpacker = EXT4Unpacker(capacityInBytes: 8.gib())
     _ = try await unpacker.unpack(image, for: .current, at: tmpExt4)
 
     let tmpXfs = destination.deletingLastPathComponent()
         .appendingPathComponent("\(destination.lastPathComponent).\(UUID().uuidString).tmp")
     defer { try? fm.removeItem(at: tmpXfs) }
-    try XfsTemplate.writeEmpty16GiB(to: tmpXfs.path)
+    try XfsTemplate.writeEmpty(sizeGB: diskGB, to: tmpXfs.path)
 
     let srcMount = Containerization.Mount.block(format: "ext4", source: tmpExt4.path, destination: "/", options: ["ro"])
     let dstMount = Containerization.Mount.block(format: "xfs", source: tmpXfs.path, destination: "/.hyg-xfs-dst", options: [])
@@ -791,7 +815,8 @@ struct HygEnvApple {
         let image = try await manager.imageStore.get(reference: opts.image, pull: true)
         let containerID = "hyg-\(UUID().uuidString.prefix(12).lowercased())"
 
-        let stdinStream = FDReaderStream(fd: STDIN_FILENO)
+        let activityHook = ActivityHook()
+        let stdinStream = FDReaderStream(fd: STDIN_FILENO, onActivity: { activityHook.fire() })
         let stdoutWriter = FDWriter(fd: STDOUT_FILENO)
         let stderrWriter = FDWriter(fd: STDERR_FILENO)
 
@@ -800,7 +825,8 @@ struct HygEnvApple {
             storeDir: opts.storeDir,
             containerID: containerID,
             image: image,
-            fsType: opts.fsType
+            fsType: opts.fsType,
+            diskGB: opts.diskGB
         )
 
         let container = try await manager.create(
@@ -822,6 +848,17 @@ struct HygEnvApple {
 
         try await container.create()
         try await container.start()
+
+        let trimmer = IdleDiskTrimmer(container: container)
+        activityHook.set { Task { await trimmer.touch() } }
+        let trimTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                if Task.isCancelled { break }
+                await trimmer.checkIdle()
+            }
+        }
+        defer { trimTask.cancel() }
 
         let status: ExitStatus = try await withThrowingTaskGroup(of: ExitStatus?.self) { group in
             group.addTask {
@@ -869,7 +906,8 @@ struct HygEnvApple {
             storeDir: opts.storeDir,
             containerID: containerID,
             image: image,
-            fsType: opts.fsType
+            fsType: opts.fsType,
+            diskGB: opts.diskGB
         )
 
         let container = try await manager.create(

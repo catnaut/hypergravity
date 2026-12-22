@@ -15,6 +15,8 @@ export interface SandboxUserConfig {
   /** Mount the host project directory at /host (virtiofs); default workspace stays native Linux FS. */
   hostMount?: boolean;
   memoryMB?: number;
+  /** Sparse virtual disk safety cap in GiB (default: 64; XFS: 16 | 64 | 256). */
+  diskGB?: number;
   cpus?: number;
   network?: boolean;
 }
@@ -39,6 +41,9 @@ export function loadUserConfig(path = defaultUserConfigPath()): SandboxUserConfi
     if (typeof raw.hostMount === "boolean") out.hostMount = raw.hostMount;
     if (typeof raw.memoryMB === "number" && Number.isInteger(raw.memoryMB) && raw.memoryMB >= 128) {
       out.memoryMB = raw.memoryMB;
+    }
+    if (typeof raw.diskGB === "number" && Number.isInteger(raw.diskGB) && raw.diskGB >= 4) {
+      out.diskGB = raw.diskGB;
     }
     if (typeof raw.cpus === "number" && Number.isInteger(raw.cpus) && raw.cpus >= 1) out.cpus = raw.cpus;
     if (typeof raw.network === "boolean") out.network = raw.network;
