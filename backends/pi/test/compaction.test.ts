@@ -78,8 +78,8 @@ test("runCachedCompaction uses explicit systemPromptOverride over stale Pi base 
   const res = await runCachedCompaction(
     { preparation: { firstKeptEntryId: "e-2", tokensBefore: 200 } },
     {
-      model: { provider: "deepseek", id: "deepseek-flash" },
-      getSystemPrompt: () => "stale pi base prompt with /Users/cat",
+      model: { provider: "test-provider", id: "test-model" },
+      getSystemPrompt: () => "stale pi base prompt with /Users/example",
       sessionManager: {
         getSessionId: () => "sess-sp",
         buildSessionProjection: () => ({ messages: projectionMessages }),
