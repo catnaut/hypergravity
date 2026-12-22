@@ -40,6 +40,7 @@ interface RuntimeConfig {
   fs: SandboxFsType;
   hostMount: boolean;
   memoryMB: number;
+  diskGB: number;
   cpus: number;
   network: boolean;
   balloon: boolean;
@@ -56,6 +57,7 @@ interface PersistedSandboxConfig {
   fs?: SandboxFsType;
   hostMount?: boolean;
   memoryMB?: number;
+  diskGB?: number;
   cpus?: number;
   network?: boolean;
   balloon?: boolean;
@@ -132,6 +134,7 @@ function saveSessionSandbox(pi: any, cfg: RuntimeConfig): void {
     fs: cfg.fs,
     hostMount: cfg.hostMount,
     memoryMB: cfg.memoryMB,
+    diskGB: cfg.diskGB,
     cpus: cfg.cpus,
     network: cfg.network,
     balloon: cfg.balloon,
@@ -332,6 +335,7 @@ export default function hypergravityPiExtension(pi: any): void {
   pi.registerFlag("sandbox-max-wakeups", { description: "Maximum alarm wakeups per turn (default: 32)", type: "string" });
   pi.registerFlag("sandbox-parallel", { description: "Enable parallel bash execution mode", type: "boolean", default: false });
   pi.registerFlag("sandbox-fs", { description: "Apple sandbox root filesystem: xfs | ext4 (default: xfs)", type: "string" });
+  pi.registerFlag("sandbox-disk", { description: "Apple sandbox sparse disk cap in GiB (default: 64; XFS: 16|64|256)", type: "string" });
   pi.registerFlag("sandbox-no-host", { description: "Do not mount host directory at /host inside Apple sandbox", type: "boolean", default: false });
   pi.registerFlag("sandbox-no-balloon", { description: "Beta: disable live virtio-balloon idle memory reclamation", type: "boolean", default: false });
 
@@ -344,6 +348,7 @@ export default function hypergravityPiExtension(pi: any): void {
     fs: "xfs",
     hostMount: true,
     memoryMB: 1024,
+    diskGB: 64,
     cpus: 2,
     network: true,
     balloon: true,
@@ -377,6 +382,7 @@ export default function hypergravityPiExtension(pi: any): void {
           image: cfg.image,
           fs: cfg.fs,
           memoryMB: cfg.memoryMB,
+          diskGB: cfg.diskGB,
           cpus: cfg.cpus,
           network: cfg.network,
           balloon: cfg.balloon,
@@ -513,6 +519,13 @@ export default function hypergravityPiExtension(pi: any): void {
       memoryMB:
         (preferSaved && typeof saved?.memoryMB === "number" && saved.memoryMB >= 128 ? saved.memoryMB : undefined) ??
         parsePositiveInt(process.env.HYPERGRAVITY_MEMORY, userDefaults.memoryMB ?? 1024, 128),
+      diskGB:
+        (preferSaved && typeof saved?.diskGB === "number" && saved.diskGB >= 4 ? saved.diskGB : undefined) ??
+        parsePositiveInt(
+          (pi.getFlag("sandbox-disk") as string | undefined) || process.env.HYPERGRAVITY_DISK_GB,
+          userDefaults.diskGB ?? 64,
+          4,
+        ),
       cpus:
         (preferSaved && typeof saved?.cpus === "number" && saved.cpus >= 1 ? saved.cpus : undefined) ??
         parsePositiveInt(process.env.HYPERGRAVITY_CPUS, userDefaults.cpus ?? 2, 1),
@@ -656,6 +669,7 @@ export default function hypergravityPiExtension(pi: any): void {
             fs: cfg.fs,
             hostMount: cfg.hostMount,
             memoryMB: cfg.memoryMB,
+            diskGB: cfg.diskGB,
             cpus: cfg.cpus,
             network: cfg.network,
             balloon: cfg.balloon,
@@ -731,6 +745,15 @@ export default function hypergravityPiExtension(pi: any): void {
                 if (!choice) return;
                 const mb = Number(choice.split(" ")[0]);
                 if (Number.isInteger(mb) && mb >= 128) await applyConfig(ctx, { memoryMB: mb });
+              },
+            },
+            {
+              label: `Disk cap: ${cfg.diskGB} GiB sparse (change...)`,
+              run: async () => {
+                const choice = await ctx.ui.select("Apple microVM Sparse Disk Cap", ["16 GiB", "64 GiB", "256 GiB"]);
+                if (!choice) return;
+                const gb = Number(choice.split(" ")[0]);
+                if (Number.isInteger(gb) && gb >= 4) await applyConfig(ctx, { diskGB: gb });
               },
             },
             {
@@ -812,6 +835,7 @@ export default function hypergravityPiExtension(pi: any): void {
               fs: cfg.fs,
               hostMount: cfg.hostMount,
               memoryMB: cfg.memoryMB,
+              diskGB: cfg.diskGB,
               cpus: cfg.cpus,
               network: cfg.network,
               balloon: cfg.balloon,

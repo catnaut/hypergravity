@@ -226,6 +226,8 @@ test("resolveEnvLaunch builds clean hyg-env-apple command argv with native XFS /
     "4",
     "--memory",
     "2048",
+    "--disk",
+    "64",
     "--cwd",
     "/workspace",
     "--mount",

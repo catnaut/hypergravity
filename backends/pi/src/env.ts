@@ -51,6 +51,8 @@ export interface AppleEnvOptions {
   readonly cpus?: number;
   /** Memory limit in MiB (default: 1024). */
   readonly memoryMB?: number;
+  /** Sparse virtual disk cap in GiB (default: 64; XFS supports 16, 64, 256). */
+  readonly diskGB?: number;
   /** Enable vmnet networking inside the microVM (default: true). */
   readonly network?: boolean;
   /** Beta: enable live virtio-balloon idle memory reclamation (default: false unless passed). */
@@ -159,6 +161,7 @@ export function resolveEnvLaunch(
   const image = env.image || process.env.HYPERGRAVITY_IMAGE || "docker.io/library/debian:bookworm-slim";
   const cpus = env.cpus ?? 2;
   const memoryMB = env.memoryMB ?? 1024;
+  const diskGB = env.diskGB ?? 64;
   const envNote = env.envNote ?? buildAppleEnvNote({ fs: fsType, guestCwd, hostMountPath });
 
   const command: string[] = [envBin];
@@ -174,6 +177,8 @@ export function resolveEnvLaunch(
     String(cpus),
     "--memory",
     String(memoryMB),
+    "--disk",
+    String(diskGB),
     "--cwd",
     guestCwd,
     "--mount",

@@ -380,7 +380,7 @@ test("user default config round-trips cleanly", () => {
   try {
     assert.deepEqual(loadUserConfig(p), {});
     saveUserConfig(
-      { env: "apple", mode: "shared", sharedName: "dev", fs: "xfs", hostMount: true, memoryMB: 2048, cpus: 4, network: false, balloon: true, idleReclaimS: 15 },
+      { env: "apple", mode: "shared", sharedName: "dev", fs: "xfs", hostMount: true, memoryMB: 2048, diskGB: 256, cpus: 4, network: false, balloon: true, idleReclaimS: 15 },
       p,
     );
     assert.deepEqual(loadUserConfig(p), {
@@ -390,6 +390,7 @@ test("user default config round-trips cleanly", () => {
       fs: "xfs",
       hostMount: true,
       memoryMB: 2048,
+      diskGB: 256,
       cpus: 4,
       network: false,
       balloon: true,
