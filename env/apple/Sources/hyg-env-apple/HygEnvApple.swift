@@ -6,6 +6,31 @@ import Darwin
 import Dispatch
 import Foundation
 
+/// Periodically issues guest FITRIM via vminitd once a shared sandbox is idle, punching holes back to APFS with zero active-I/O overhead.
+actor IdleDiskTrimmer {
+    private let container: LinuxContainer
+    private let idleThresholdNanos: UInt64 = 20 * 1_000_000_000
+    private var lastActivity: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var dirty: Bool = false
+
+    init(container: LinuxContainer) {
+        self.container = container
+    }
+
+    func touch() {
+        lastActivity = DispatchTime.now().uptimeNanoseconds
+        dirty = true
+    }
+
+    func checkIdle() async {
+        guard dirty else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now >= lastActivity && (now - lastActivity) >= idleThresholdNanos else { return }
+        dirty = false
+        try? await container.filesystemOperation(operation: .trim, path: "/")
+    }
+}
+
 // MARK: - Raw non-TTY full-duplex stdio / socket adapters
 
 final class FDReaderStream: ReaderStream, @unchecked Sendable {
@@ -867,6 +892,16 @@ struct HygEnvApple {
         try await container.create()
         try await container.start()
 
+        let trimmer = IdleDiskTrimmer(container: container)
+        let trimTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                if Task.isCancelled { break }
+                await trimmer.checkIdle()
+            }
+        }
+        defer { trimTask.cancel() }
+
         let wsMount = opts.mounts.first(where: { $0.destination == "/host" })?.source
             ?? opts.mounts.first(where: { $0.destination == opts.cwd })?.source
             ?? ""
@@ -903,7 +938,7 @@ struct HygEnvApple {
                     let cflags = Darwin.fcntl(clientFD, F_GETFL)
                     _ = Darwin.fcntl(clientFD, F_SETFL, cflags & ~O_NONBLOCK)
                     Task.detached {
-                        await handleSharedClient(clientFD: clientFD, container: container, baseEnv: opts.env)
+                        await handleSharedClient(clientFD: clientFD, container: container, baseEnv: opts.env, trimmer: trimmer)
                     }
                 } else if errno == EINTR {
                     continue
@@ -927,7 +962,7 @@ struct HygEnvApple {
         return 0
     }
 
-    static func handleSharedClient(clientFD: Int32, container: LinuxContainer, baseEnv: [String]) async {
+    static func handleSharedClient(clientFD: Int32, container: LinuxContainer, baseEnv: [String], trimmer: IdleDiskTrimmer) async {
         defer { Darwin.close(clientFD) }
         guard let (line, remainder) = readFirstLine(fd: clientFD),
               let req = try? JSONDecoder().decode(AttachRequest.self, from: line),
@@ -936,8 +971,11 @@ struct HygEnvApple {
             return
         }
 
+        await trimmer.touch()
         let execID = "exec-\(UUID().uuidString.prefix(10).lowercased())"
-        let reader = FDReaderStream(fd: clientFD, initialData: remainder)
+        let reader = FDReaderStream(fd: clientFD, initialData: remainder, onActivity: {
+            Task { await trimmer.touch() }
+        })
         let stdoutWriter = FDWriter(fd: clientFD)
         let stderrWriter = FDWriter(fd: STDERR_FILENO)
 
