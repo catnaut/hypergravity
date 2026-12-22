@@ -33,10 +33,8 @@ export interface AppleEnvOptions {
   readonly hostDir?: string | false;
   /** Mount point inside the microVM for `hostDir` (default: "/host"). */
   readonly hostMountPath?: string;
-  /** Default working directory on native Linux FS inside the microVM (default: "/workspace"). */
+  /** Default working directory on native Linux ext4 inside the microVM (default: "/workspace"). */
   readonly guestCwd?: string;
-  /** Container root filesystem inside the microVM (default: "xfs" with CoW reflink). */
-  readonly fs?: "xfs" | "ext4";
   /** Optional override for the short environment note appended upstream to MCP initialize.instructions. */
   readonly envNote?: string;
   /** OCI image reference (default: "docker.io/library/debian:bookworm-slim"). */
@@ -51,7 +49,7 @@ export interface AppleEnvOptions {
   readonly cpus?: number;
   /** Memory limit in MiB (default: 1024). */
   readonly memoryMB?: number;
-  /** Sparse virtual disk cap in GiB (default: 64; XFS supports 16, 64, 256). */
+  /** Sparse virtual ext4 disk cap in GiB (default: 64, any integer >= 2). */
   readonly diskGB?: number;
   /** Enable vmnet networking inside the microVM (default: true). */
   readonly network?: boolean;
@@ -125,16 +123,14 @@ function resolveGuestBinDir(explicitDir: string | undefined, binName: string): s
  * (composed into MCP `initialize.instructions` by `core/kernel`).
  */
 export function buildAppleEnvNote(opts: {
-  fs?: "xfs" | "ext4";
   guestCwd?: string;
   hostMountPath?: string | false;
 } = {}): string {
-  const fsLabel = (opts.fs ?? "xfs") === "xfs" ? "XFS with CoW reflink" : "ext4";
   const cwd = opts.guestCwd || "/workspace";
   if (opts.hostMountPath) {
-    return `Environment: Linux microVM (${fsLabel}). Default cwd ${cwd} is native Linux FS; host directory is mounted at ${opts.hostMountPath} (virtiofs). Prefer ${cwd} for installs and builds; access ${opts.hostMountPath} only for host files.`;
+    return `Environment: Linux microVM (ext4). Default cwd ${cwd} is native Linux FS; host directory is mounted at ${opts.hostMountPath} (virtiofs). Prefer ${cwd} for installs and builds; access ${opts.hostMountPath} only for host files.`;
   }
-  return `Environment: Linux microVM (${fsLabel}). Default cwd ${cwd} is native Linux FS.`;
+  return `Environment: Linux microVM (ext4). Default cwd ${cwd} is native Linux FS.`;
 }
 
 /**
@@ -156,13 +152,12 @@ export function resolveEnvLaunch(
   const guestBinName = env.guestBinName || "hyg-linux-arm64";
   const guestBinDir = resolveGuestBinDir(env.guestBinDir, guestBinName);
   const guestCwd = env.guestCwd || "/workspace";
-  const fsType = env.fs ?? "xfs";
   const hostMountPath = env.hostDir === false ? false : (env.hostMountPath || "/host");
   const image = env.image || process.env.HYPERGRAVITY_IMAGE || "docker.io/library/debian:bookworm-slim";
   const cpus = env.cpus ?? 2;
   const memoryMB = env.memoryMB ?? 1024;
   const diskGB = env.diskGB ?? 64;
-  const envNote = env.envNote ?? buildAppleEnvNote({ fs: fsType, guestCwd, hostMountPath });
+  const envNote = env.envNote ?? buildAppleEnvNote({ guestCwd, hostMountPath });
 
   const command: string[] = [envBin];
   if (env.mode === "shared") {
@@ -171,8 +166,6 @@ export function resolveEnvLaunch(
   command.push(
     "--image",
     image,
-    "--fs",
-    fsType,
     "--cpus",
     String(cpus),
     "--memory",
