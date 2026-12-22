@@ -29,6 +29,14 @@ struct ReclaimStats: Codable, Sendable {
     let targetMB: Double
     let configuredMB: Double
     let anonMB: Double
+    let diskBeforeMB: Double
+    let diskAfterMB: Double
+}
+
+func allocatedDiskBytes(at path: String) -> UInt64 {
+    var st = Darwin.stat()
+    guard Darwin.lstat(path, &st) == 0 else { return 0 }
+    return UInt64(max(0, st.st_blocks)) * 512
 }
 
 func alignUp1MiB(_ bytes: UInt64) -> UInt64 {
@@ -38,14 +46,16 @@ func alignUp1MiB(_ bytes: UInt64) -> UInt64 {
 
 actor MemoryReclaimer {
     private let container: LinuxContainer
+    private let rootfsPath: String
     private let configured: UInt64
     private let idleThresholdNanos: UInt64
     private var lastActivity: UInt64 = DispatchTime.now().uptimeNanoseconds
     private var inflated: Bool = false
     private var currentTarget: UInt64
 
-    init(container: LinuxContainer, idleReclaimS: UInt64) {
+    init(container: LinuxContainer, rootfsPath: String, idleReclaimS: UInt64) {
         self.container = container
+        self.rootfsPath = rootfsPath
         let cfg = alignUp1MiB(container.vm.memoryInBytes)
         self.configured = cfg
         self.currentTarget = cfg
@@ -63,9 +73,12 @@ actor MemoryReclaimer {
         }
     }
 
-    /// Inflates the virtio-balloon to a safe working-set floor (preserving anon + slab + kernel headroom).
+    /// Inflates the virtio-balloon to a safe working-set floor and trims freed rootfs blocks back to APFS.
     @discardableResult
     func reclaimNow(reason: String, waitForDrop: Bool = false) async throws -> ReclaimStats {
+        let diskBefore = allocatedDiskBytes(at: rootfsPath)
+        try? await container.filesystemOperation(operation: .trim, path: "/")
+        let diskAfter = allocatedDiskBytes(at: rootfsPath)
         let mib: UInt64 = 1 << 20
         let beforeMem = (try? await container.statistics(categories: .memory))?.memory
         let before = beforeMem?.usageBytes ?? 0
@@ -109,12 +122,14 @@ actor MemoryReclaimer {
             afterMB: (toMB(after) * 10).rounded() / 10,
             targetMB: (toMB(target) * 10).rounded() / 10,
             configuredMB: (toMB(configured) * 10).rounded() / 10,
-            anonMB: (toMB(anon) * 10).rounded() / 10
+            anonMB: (toMB(anon) * 10).rounded() / 10,
+            diskBeforeMB: (toMB(diskBefore) * 10).rounded() / 10,
+            diskAfterMB: (toMB(diskAfter) * 10).rounded() / 10
         )
         writeStderr(
             String(
-                format: "hyg-env-apple: balloon reclaim (%@) guest=%.1fM -> %.1fM (target=%.0fM, anon=%.1fM, max=%.0fM)\n",
-                reason, res.beforeMB, res.afterMB, res.targetMB, res.anonMB, res.configuredMB
+                format: "hyg-env-apple: reclaim (%@) ram=%.1fM -> %.1fM (target=%.0fM, anon=%.1fM, max=%.0fM) disk=%.1fM -> %.1fM\n",
+                reason, res.beforeMB, res.afterMB, res.targetMB, res.anonMB, res.configuredMB, res.diskBeforeMB, res.diskAfterMB
             )
         )
         return res
@@ -952,7 +967,7 @@ struct HygEnvApple {
         try await container.create()
         try await container.start()
 
-        let reclaimer = MemoryReclaimer(container: container, idleReclaimS: opts.idleReclaimS)
+        let reclaimer = MemoryReclaimer(container: container, rootfsPath: rootfs.source, idleReclaimS: opts.idleReclaimS)
         activityHook.set { Task { await reclaimer.touch() } }
         let idleTask: Task<Void, Never>? = opts.balloon
             ? Task {
@@ -1043,7 +1058,7 @@ struct HygEnvApple {
         try await container.create()
         try await container.start()
 
-        let reclaimer = MemoryReclaimer(container: container, idleReclaimS: opts.idleReclaimS)
+        let reclaimer = MemoryReclaimer(container: container, rootfsPath: rootfs.source, idleReclaimS: opts.idleReclaimS)
         let idleTask: Task<Void, Never>? = opts.balloon
             ? Task {
                 let intervalMs = max(1000, min(5000, (opts.idleReclaimS * 1000) / 2))
@@ -1341,8 +1356,8 @@ struct HygEnvApple {
         }
         if let stats = try? JSONDecoder().decode(ReclaimStats.self, from: line) {
             let msg = String(
-                format: "reclaimed '%@': guest %.1f MiB -> %.1f MiB (balloon target %.0f MiB / %.0f MiB, anon %.1f MiB)\n",
-                name, stats.beforeMB, stats.afterMB, stats.targetMB, stats.configuredMB, stats.anonMB
+                format: "reclaimed '%@': guest %.1f MiB -> %.1f MiB (balloon target %.0f MiB / %.0f MiB, anon %.1f MiB) | disk %.1f MiB -> %.1f MiB\n",
+                name, stats.beforeMB, stats.afterMB, stats.targetMB, stats.configuredMB, stats.anonMB, stats.diskBeforeMB, stats.diskAfterMB
             )
             try writeAll(fd: STDOUT_FILENO, data: Data(msg.utf8))
             return 0

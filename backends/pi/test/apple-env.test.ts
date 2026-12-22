@@ -331,13 +331,16 @@ test(
       });
       assert.ok(!drv.isError, `virtio_balloon device not bound: ${JSON.stringify(drv)}`);
 
-      // 2. Fill 192 MiB of reclaimable Linux page cache on native ext4 (/root).
+      // 2. Fill 192 MiB of page cache AND write+delete a 128 MiB file to verify both RAM balloon & APFS FITRIM shrink.
       const fill = await client.callTool("bash", {
-        command: "dd if=/dev/zero of=/root/cache.bin bs=1M count=192 status=none && sync && cat /root/cache.bin > /dev/null",
+        command: [
+          "dd if=/dev/urandom of=/workspace/trim-me.bin bs=1M count=128 status=none && sync && rm -f /workspace/trim-me.bin && sync",
+          "dd if=/dev/zero of=/root/cache.bin bs=1M count=192 status=none && sync && cat /root/cache.bin > /dev/null",
+        ].join(" && "),
       });
       assert.ok(!fill.isError, JSON.stringify(fill));
 
-      // 3. Trigger live virtio-balloon reclamation and verify memory drops substantially.
+      // 3. Trigger live virtio-balloon + FITRIM reclamation and verify BOTH guest RAM and host APFS disk drop substantially.
       const report = await reclaimAppleSharedSandbox(name);
       const match = report.match(/guest ([0-9.]+) MiB -> ([0-9.]+) MiB/);
       assert.ok(match, `unexpected reclaim report: ${report}`);
@@ -345,6 +348,12 @@ test(
       const afterMB = Number(match[2]);
       assert.ok(beforeMB >= 180, `expected >=180 MiB before reclaim, got ${beforeMB} (${report})`);
       assert.ok(afterMB < beforeMB * 0.65, `expected live balloon drop (<65%), got ${beforeMB} -> ${afterMB} (${report})`);
+      const diskMatch = report.match(/disk ([0-9.]+) MiB -> ([0-9.]+) MiB/);
+      assert.ok(diskMatch, `missing disk reclaim stats: ${report}`);
+      assert.ok(
+        Number(diskMatch[1]) - Number(diskMatch[2]) >= 96,
+        `expected >=96 MiB APFS FITRIM shrinkage, got ${diskMatch[1]} -> ${diskMatch[2]} (${report})`,
+      );
 
       // 4. Subsequent command immediately deflates the balloon and runs cleanly.
       const afterCmd = await client.callTool("bash", { command: "echo deflated-ok" });
