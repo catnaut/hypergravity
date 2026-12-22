@@ -40,17 +40,17 @@ test(
       const tools = await client.listTools();
       assert.equal(tools.length, 1);
       assert.equal(tools[0].name, "bash");
-      assert.match(client.instructions ?? "", /XFS with CoW reflink/);
+      assert.match(client.instructions ?? "", /Linux microVM \(ext4\)/);
       assert.match(client.instructions ?? "", /\/host \(virtiofs\)/);
 
-      // 1. Default cwd is native Linux XFS (/workspace) with working CoW reflink; host files live explicitly at /host.
+      // 1. Default cwd is native Linux ext4 (/workspace) with zero-copy hardlinks; host files live explicitly at /host.
       const res = await client.callTool("bash", {
         command: [
           "uname -s -m",
           "pwd",
           "df -T /workspace | tail -1",
           'test ! -e /workspace/host.txt && echo "WORKSPACE_NATIVE=OK"',
-          "dd if=/dev/urandom of=/workspace/src.bin bs=1M count=8 status=none && cp --reflink=always /workspace/src.bin /workspace/cow.bin && echo REFLINK=OK",
+          "echo link-ok > /workspace/src.txt && ln /workspace/src.txt /workspace/hardlink.txt && cat /workspace/hardlink.txt",
           'cat /host/host.txt && echo "from-guest" > /host/guest.txt',
           'echo "SECRET=${HYPERGRAVITY_TEST_HOST_SECRET:-CLEAN}"',
         ].join(" && "),
@@ -59,9 +59,9 @@ test(
       const text = res.content.map((b) => b.text ?? "").join("\n");
       assert.match(text, /Linux aarch64/);
       assert.match(text, /\/workspace/);
-      assert.match(text, /\bxfs\b/);
+      assert.match(text, /\bext4\b/);
       assert.match(text, /WORKSPACE_NATIVE=OK/);
-      assert.match(text, /REFLINK=OK/);
+      assert.match(text, /link-ok/);
       assert.match(text, /from-host/);
       assert.match(text, /SECRET=CLEAN/);
       assert.equal(readFileSync(join(ws, "guest.txt"), "utf8").trim(), "from-guest");
@@ -155,7 +155,7 @@ test(
 
         // 2. `/sandbox offline` configures Apple Debian microVM lazily (idle until first bash call!).
         await cmd.handler("offline", uiCtx);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim · xfs .*offline · \/host\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline · \/host\)$/);
 
         // 2a. Upstream system prompt BEFORE lazy boot matches AFTER lazy boot byte-for-byte (KV-cache prefix stability!).
         const spBeforeBoot = await runner.emitBeforeAgentStart(
@@ -168,11 +168,11 @@ test(
           },
         );
         const promptBeforeBoot = spBeforeBoot.systemPromptOptions.forceSystemPrompt ?? "";
-        assert.match(promptBeforeBoot, /XFS with CoW reflink/);
+        assert.match(promptBeforeBoot, /Linux microVM \(ext4\)/);
         assert.match(promptBeforeBoot, /\/host \(virtiofs\)/);
 
         assert.match(await runBash("uname -s"), /Linux/);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim · xfs .*offline · \/host\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim .*offline · \/host\)$/);
 
         // 2b. System prompt after live boot is identical to pre-boot probe (no AGENTS.md, no host path, no Pi docs).
         const spRes = await runner.emitBeforeAgentStart(
@@ -196,13 +196,13 @@ test(
         // 2c. Session persistence survives full `/reload` (re-binds Apple Debian offline microVM lazily!).
         await session.extensionRunner?.emit({ type: "session_shutdown", reason: "reload" });
         await session.extensionRunner?.emit({ type: "session_start", reason: "reload" });
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim · xfs .*offline · \/host\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline · \/host\)$/);
         assert.match(await runBash("uname -s"), /Linux/);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim · xfs .*offline · \/host\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · running \(debian:bookworm-slim .*offline · \/host\)$/);
 
         // 2d. `/sandbox stop` destroys microVM immediately -> back to idle (RAM reclaimed).
         await cmd.handler("stop", uiCtx);
-        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim · xfs .*offline · \/host\)$/);
+        assert.match(statuses.at(-1) ?? "", /^sandbox: apple \[new\] · idle \(debian:bookworm-slim .*offline · \/host\)$/);
 
         // 3. `/sandbox local` switches back to local shell.
         await cmd.handler("local", uiCtx);
@@ -299,15 +299,14 @@ test("user default config round-trips cleanly", () => {
   const p = join(dir, "config.json");
   try {
     assert.deepEqual(loadUserConfig(p), {});
-    saveUserConfig({ env: "apple", mode: "shared", sharedName: "dev", fs: "xfs", hostMount: true, memoryMB: 2048, diskGB: 256, cpus: 4, network: false }, p);
+    saveUserConfig({ env: "apple", mode: "shared", sharedName: "dev", hostMount: true, memoryMB: 2048, diskGB: 50, cpus: 4, network: false }, p);
     assert.deepEqual(loadUserConfig(p), {
       env: "apple",
       mode: "shared",
       sharedName: "dev",
-      fs: "xfs",
       hostMount: true,
       memoryMB: 2048,
-      diskGB: 256,
+      diskGB: 50,
       cpus: 4,
       network: false,
     });

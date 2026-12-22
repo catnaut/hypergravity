@@ -4,18 +4,16 @@ import { dirname, join } from "node:path";
 
 export type SandboxEnvKind = "local" | "apple";
 export type SandboxSharingMode = "ephemeral" | "shared";
-export type SandboxFsType = "xfs" | "ext4";
 
 export interface SandboxUserConfig {
   env?: SandboxEnvKind;
   mode?: SandboxSharingMode;
   sharedName?: string;
   image?: string;
-  fs?: SandboxFsType;
   /** Mount the host project directory at /host (virtiofs); default workspace stays native Linux FS. */
   hostMount?: boolean;
   memoryMB?: number;
-  /** Sparse virtual disk safety cap in GiB (default: 64; XFS: 16 | 64 | 256). */
+  /** Sparse virtual ext4 disk cap in GiB (default: 64, any integer >= 2). */
   diskGB?: number;
   cpus?: number;
   network?: boolean;
@@ -37,12 +35,11 @@ export function loadUserConfig(path = defaultUserConfigPath()): SandboxUserConfi
     if (raw.mode === "ephemeral" || raw.mode === "shared") out.mode = raw.mode;
     if (typeof raw.sharedName === "string" && raw.sharedName.trim()) out.sharedName = raw.sharedName.trim();
     if (typeof raw.image === "string" && raw.image.trim()) out.image = raw.image.trim();
-    if (raw.fs === "xfs" || raw.fs === "ext4") out.fs = raw.fs;
     if (typeof raw.hostMount === "boolean") out.hostMount = raw.hostMount;
     if (typeof raw.memoryMB === "number" && Number.isInteger(raw.memoryMB) && raw.memoryMB >= 128) {
       out.memoryMB = raw.memoryMB;
     }
-    if (typeof raw.diskGB === "number" && Number.isInteger(raw.diskGB) && raw.diskGB >= 4) {
+    if (typeof raw.diskGB === "number" && Number.isInteger(raw.diskGB) && raw.diskGB >= 2) {
       out.diskGB = raw.diskGB;
     }
     if (typeof raw.cpus === "number" && Number.isInteger(raw.cpus) && raw.cpus >= 1) out.cpus = raw.cpus;
